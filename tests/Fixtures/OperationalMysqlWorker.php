@@ -104,16 +104,18 @@ try {
         }
     });
     DB::listen(function (QueryExecuted $query) use (&$queries, &$selected, &$locked, $options, $write, $wait, $connectionId): void {
-        if (! str_contains($query->sql, 'talkto_messages')) {
+        $sql = strtolower($query->sql);
+        $deadLetterQuery = $options['operation'] === 'dlq' && str_contains($sql, '`talkto_dead_letters`');
+        if (! str_contains($sql, '`talkto_messages`') && ! $deadLetterQuery) {
             return;
         }
 
         $bindings = array_map(fn (mixed $value): mixed => $value instanceof DateTimeInterface ? $value->format('Y-m-d H:i:s.uP') : $value, $query->bindings);
         $queries[] = ['sql' => $query->sql, 'bindings' => $bindings, 'elapsed_ms' => $query->time];
-        $sql = strtolower($query->sql);
 
         if (! $selected && str_starts_with($sql, 'select ') && str_contains($sql, 'order by')
-            && (str_contains($sql, '`next_retry_at` asc') || str_contains($sql, '`locked_at` asc'))) {
+            && (str_contains($sql, '`next_retry_at` asc') || str_contains($sql, '`locked_at` asc')
+                || ($deadLetterQuery && str_contains($sql, '`created_at` asc')))) {
             $selected = true;
             $write('selected', ['connection_id' => $connectionId, 'sql' => $query->sql, 'bindings' => $bindings, 'time' => microtime(true)]);
 
@@ -145,6 +147,9 @@ try {
 
     if ($operation === 'retry') {
         $result['exit_code'] = Artisan::call('talkto:retry-failed', ['--direction' => 'outgoing', '--limit' => 10]);
+        $result['summary'] = trim(Artisan::output());
+    } elseif ($operation === 'dlq') {
+        $result['exit_code'] = Artisan::call('talkto:dlq-reprocess', ['--id' => $options['dead_letter_id'], '--force' => true]);
         $result['summary'] = trim(Artisan::output());
     } elseif ($operation === 'recover') {
         $result['summary'] = app(TalktoStaleMessageRecoveryService::class)->recover('outgoing', 10, 10, false);

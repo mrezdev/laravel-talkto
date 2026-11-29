@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Queue;
 use Mrezdev\LaravelTalkto\Models\TalktoAttempt;
 use Mrezdev\LaravelTalkto\Models\TalktoDeadLetter;
 use Mrezdev\LaravelTalkto\Models\TalktoEvent;
@@ -147,6 +148,28 @@ test('type dead letters only prunes dead letters', function (): void {
         ->and(TalktoAttempt::query()->count())->toBe(1)
         ->and(TalktoEvent::query()->count())->toBe(1)
         ->and(TalktoMessage::query()->count())->toBe(1);
+});
+
+test('forced reprocessing skips a pruned dead letter for a retained message', function (): void {
+    Queue::fake();
+
+    $message = talktoMessage('pruned-reprocess-history', 'failed_final', now()->subDays(200));
+    $attempt = oldAttempt($message->message_id, $message);
+    $event = oldEvent($message->message_id, $message);
+    $deadLetter = oldDeadLetter($message->message_id, $message);
+    $deadLetter->forceFill(['reprocess_count' => 1, 'status' => 'failed_reprocess'])->save();
+
+    expect(Artisan::call('talkto:prune', ['--type' => 'dead-letters']))->toBe(0)
+        ->and($deadLetter->fresh())->toBeNull();
+
+    expect(Artisan::call('talkto:dlq-reprocess', ['--message-id' => $message->message_id, '--force' => true]))->toBe(0)
+        ->and(Artisan::output())->toContain('scanned=0 eligible=0 dispatched=0')
+        ->and(TalktoDeadLetter::query()->where('message_id', $message->message_id)->exists())->toBeFalse()
+        ->and($message->fresh()->getRawOriginal())->toBe($message->getRawOriginal())
+        ->and($attempt->fresh()->getRawOriginal())->toBe($attempt->getRawOriginal())
+        ->and($event->fresh()->getRawOriginal())->toBe($event->getRawOriginal());
+
+    Queue::assertNothingPushed();
 });
 
 test('type messages prunes terminal messages and required related rows only', function (): void {

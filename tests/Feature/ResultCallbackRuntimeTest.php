@@ -1125,6 +1125,40 @@ test('default v2 callback receiver can recover retryable failure with later succ
         ->and(TalktoNonce::query()->count())->toBe(2);
 });
 
+test('a signed success reconciles an earlier final callback and survives its redelivery', function (): void {
+    $message = p04OutgoingMessage('callback-final-then-success');
+    $failure = TalktoIncomingCommandResult::failedFinal('Final handler failure.', LogicException::class);
+    [$failureEnvelope, $failureHeaders] = p04SignedV2Callback($message, $failure);
+    $receiver = app(ResultCallbackReceiverContract::class);
+
+    expect($receiver->receiveResult($failureEnvelope, $failureHeaders))->toMatchArray(['accepted' => true, 'status' => 'applied']);
+    $message->refresh();
+    expect($message->overall_status)->toBe('failed_final')
+        ->and($message->destination_action_status)->toBe('failed_final')
+        ->and($message->failed_at)->not->toBeNull()
+        ->and($message->last_error)->toBe('Final handler failure.');
+
+    [$successEnvelope, $successHeaders] = p04SignedV2Callback(
+        $message,
+        TalktoIncomingCommandResult::succeeded(['processed' => true]),
+        ['callback_message_id' => 'callback-reconciled-success']
+    );
+    expect($receiver->receiveResult($successEnvelope, $successHeaders))->toMatchArray(['accepted' => true, 'status' => 'applied']);
+    $message->refresh();
+    expect($message->overall_status)->toBe('completed')
+        ->and($message->destination_action_status)->toBe('succeeded')
+        ->and($message->completed_at)->not->toBeNull()
+        ->and($message->failed_at)->toBeNull()
+        ->and($message->last_error)->toBeNull();
+
+    $completed = $message->getRawOriginal();
+    [$redeliveryEnvelope, $redeliveryHeaders] = p04SignedV2Callback($message, $failure, ['nonce' => 'callback-final-redelivery']);
+    expect($receiver->receiveResult($redeliveryEnvelope, $redeliveryHeaders))->toMatchArray(['accepted' => true, 'status' => 'stale_ignored'])
+        ->and($message->fresh()->getRawOriginal())->toBe($completed)
+        ->and(TalktoEvent::query()->where('event_type', 'result_callback_applied')->orderBy('id')->pluck('new_status')->all())->toBe(['failed_final', 'completed'])
+        ->and(TalktoNonce::query()->count())->toBe(3);
+});
+
 test('callback route maps reused v2 nonce to conflict', function (): void {
     $message = p04OutgoingMessage('p04-receive-v2-route-conflict');
     [$envelope, $headers] = p04SignedV2Callback(

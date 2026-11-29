@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
@@ -10,6 +11,7 @@ use Mrezdev\LaravelTalkto\Models\TalktoDeadLetter;
 use Mrezdev\LaravelTalkto\Models\TalktoEvent;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
 use Mrezdev\LaravelTalkto\Services\TalktoDeadLetterQueue;
+use Mrezdev\LaravelTalkto\Services\TalktoDispatchIntentService;
 use Mrezdev\LaravelTalkto\Services\TalktoOutgoingEnvelopeBuilder;
 use Mrezdev\LaravelTalkto\Services\TalktoPayloadHasher;
 use Mrezdev\LaravelTalkto\Services\TalktoRetryPolicy;
@@ -119,9 +121,23 @@ test('dead letter storage can be disabled', function (): void {
 });
 
 test('dead letter reprocess dry run does not dispatch or update rows', function (): void {
-    Queue::fake();
-    $message = dlqOutgoingMessage('dlq-dry-run', ['overall_status' => 'failed_final', 'transport_status' => 'failed_final']);
-    $deadLetter = app(TalktoDeadLetterQueue::class)->store($message, 'Final failure.');
+    $this->loadMigrationsFrom(__DIR__.'/../../database/dispatch-intents');
+    expect($this->artisan('migrate')->run())->toBe(0);
+    config([
+        'talkto.dispatch_intents.enabled' => true,
+        'talkto.dispatch_intents.publish_after_commit' => false,
+        'queue.default' => 'database',
+    ]);
+    $this->freezeTime();
+    $message = DB::transaction(function (): TalktoMessage {
+        $message = dlqOutgoingMessage('dlq-dry-run', ['max_attempts' => 1]);
+        app(TalktoDispatchIntentService::class)->record($message);
+
+        return $message;
+    });
+    Http::fake(['*' => Http::response('Temporary failure.', 503)]);
+    (new SendTalktoMessage($message->id))->handle(app(TalktoOutgoingEnvelopeBuilder::class), app(TalktoRetryPolicy::class));
+    $deadLetter = TalktoDeadLetter::query()->where('message_id', $message->message_id)->sole();
     $succeeded = dlqOutgoingMessage('dlq-dry-run-succeeded', ['overall_status' => 'succeeded', 'transport_status' => 'sent']);
     $succeededDeadLetter = app(TalktoDeadLetterQueue::class)->store($succeeded, 'Historical failure.');
     TalktoDeadLetter::query()->create([
@@ -131,11 +147,22 @@ test('dead letter reprocess dry run does not dispatch or update rows', function 
         'status' => 'open',
     ]);
 
+    $tables = ['talkto_messages', 'talkto_dead_letters', 'talkto_attempts', 'talkto_events', 'talkto_dispatch_intents'];
+    $snapshot = fn (): array => array_map(
+        fn (string $table): array => DB::table($table)->orderBy('id')->get()->map(fn (object $row): array => (array) $row)->all(),
+        $tables,
+    );
+    $before = $snapshot();
+    $this->travel(1)->minute();
+    Queue::fake();
+
     expect(Artisan::call('talkto:dlq-reprocess', ['--dry-run' => true]))->toBe(0)
         ->and(Artisan::output())->toContain('scanned=3 eligible=1 dispatched=0 skipped=2 missing_original=1');
 
-    Queue::assertNotPushed(SendTalktoMessage::class);
-    expect($deadLetter->fresh()->status)->toBe('open')
+    Queue::assertNothingPushed();
+    Http::assertSentCount(1);
+    expect($snapshot())->toBe($before)
+        ->and($deadLetter->fresh()->status)->toBe('open')
         ->and($deadLetter->fresh()->reprocess_count)->toBe(0)
         ->and($succeededDeadLetter->fresh()->status)->toBe('open')
         ->and($succeededDeadLetter->fresh()->reprocess_count)->toBe(0)
@@ -202,16 +229,44 @@ test('dead letter reprocess limit is respected and force bypasses it', function 
     expect($deadLetter->fresh()->reprocess_count)->toBe(2);
 });
 
-test('dead letter reprocess does not dispatch succeeded original messages', function (): void {
+test('dead letter reprocess does not dispatch successful original messages', function (string $direction, string $status, bool $force): void {
     Queue::fake();
-    $message = dlqOutgoingMessage('dlq-succeeded', ['overall_status' => 'succeeded', 'transport_status' => 'sent']);
-    app(TalktoDeadLetterQueue::class)->store($message, 'Historical failure.');
+    $message = $direction === 'outgoing'
+        ? dlqOutgoingMessage('dlq-succeeded', ['overall_status' => $status, 'transport_status' => 'sent'])
+        : dlqIncomingMessage('dlq-succeeded', ['overall_status' => $status, 'destination_action_status' => $status]);
+    $message->refresh();
+    $deadLetter = app(TalktoDeadLetterQueue::class)->store($message, 'Historical failure.')->fresh();
 
-    expect(Artisan::call('talkto:dlq-reprocess'))->toBe(0);
+    expect(Artisan::call('talkto:dlq-reprocess', ['--force' => $force]))->toBe(0);
 
-    Queue::assertNotPushed(SendTalktoMessage::class);
-    expect(TalktoEvent::query()->where('message_id', 'dlq-succeeded')->where('event_type', 'dead_letter_reprocess_skipped')->exists())->toBeTrue()
+    Queue::assertNothingPushed();
+    expect($message->fresh()->getAttributes())->toBe($message->getAttributes())
+        ->and($deadLetter->fresh()->getAttributes())->toBe($deadLetter->getAttributes())
+        ->and($deadLetter->fresh()->status)->toBe(TalktoDeadLetterQueue::STATUS_OPEN)
+        ->and($deadLetter->fresh()->reprocess_count)->toBe(0)
+        ->and(TalktoEvent::query()->where('message_id', 'dlq-succeeded')->where('event_type', 'dead_letter_reprocess_skipped')->exists())->toBeTrue()
         ->and(Schema::hasTable('talkto_processed_messages'))->toBeFalse();
+})->with([
+    'succeeded outgoing' => ['outgoing', 'succeeded', false],
+    'completed outgoing with force' => ['outgoing', 'completed', true],
+    'succeeded incoming with force' => ['incoming', 'succeeded', true],
+]);
+
+test('forced dead letter reprocess honors service ownership', function (): void {
+    Queue::fake();
+    $message = dlqIncomingMessage('foreign-incoming-dead-letter', [
+        'target_service' => 'another-service',
+        'overall_status' => 'failed_final',
+        'destination_action_status' => 'failed_final',
+    ])->fresh();
+    $deadLetter = app(TalktoDeadLetterQueue::class)->store($message, 'Final failure.')->fresh();
+
+    expect(Artisan::call('talkto:dlq-reprocess', ['--id' => $deadLetter->id, '--force' => true]))->toBe(0)
+        ->and(Artisan::output())->toContain('eligible=0 dispatched=0 skipped=1')
+        ->and($message->fresh()->getAttributes())->toBe($message->getAttributes())
+        ->and($deadLetter->fresh()->getAttributes())->toBe($deadLetter->getAttributes())
+        ->and($message->events()->where('event_type', 'dead_letter_reprocess_skipped')->sole()->meta['reason'])->toBe('wrong_service');
+    Queue::assertNothingPushed();
 });
 
 test('dead letter reprocess skips unsupported original direction without dispatched count', function (): void {

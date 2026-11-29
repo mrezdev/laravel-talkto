@@ -252,6 +252,43 @@ test('protected unresolved processing cannot be reexecuted by a duplicate job or
         ->and(DB::table('jobs')->count())->toBe(0);
 });
 
+test('forced dead-letter reprocessing cannot reopen an unresolved reliable handler result', function (): void {
+    reliableCallbackEnable();
+    $incoming = reliableCallbackIncoming('protected-dead-letter-recovery');
+    $deadLetter = app(TalktoDeadLetterQueue::class)->store($incoming, 'Retained failure record.');
+    TalktoDispatchTestHooks::set('reliable_callback.after_handler', fn () => throw new RuntimeException('Interrupted after the handler returned.'));
+
+    expect(fn () => app(ProcessIncomingTalktoMessagePipeline::class)->process(
+        $incoming->id,
+        reliableCallbackResolver(TalktoIncomingCommandResult::succeeded())
+    ))->toThrow(TalktoReliableCallbackPersistenceException::class);
+
+    $incoming->refresh();
+    expect($incoming->locked_by)->toStartWith('reliable-callback:')
+        ->and(TalktoEvent::query()->where('event_type', 'reliable_callback_investigation_required')->sole()->meta)
+        ->toMatchArray(['result_returned' => true]);
+    $messageBefore = $incoming->getRawOriginal();
+    $attemptBefore = TalktoAttempt::query()->sole()->getRawOriginal();
+    $deadLetterBefore = $deadLetter->fresh()->getRawOriginal();
+
+    config(['talkto.callbacks.reliable.enabled' => false]);
+    $claim = app(TalktoDispatchClaimingService::class)->claimDeadLetterForReprocess($deadLetter, true, 'test-reprocess');
+    expect($claim->claimed)->toBeFalse()
+        ->and($claim->status)->toBe('reliable_callback_investigation_required');
+
+    $this->artisan('talkto:dlq-reprocess', ['--id' => $deadLetter->id, '--force' => true])
+        ->expectsOutputToContain('eligible=0 dispatched=0 skipped=1')
+        ->assertSuccessful();
+
+    expect($incoming->fresh()->getRawOriginal())->toBe($messageBefore)
+        ->and(TalktoAttempt::query()->sole()->getRawOriginal())->toBe($attemptBefore)
+        ->and($deadLetter->fresh()->getRawOriginal())->toBe($deadLetterBefore)
+        ->and(ReliableCallbackFeatureProbe::$handlerCalls)->toBe(1)
+        ->and(TalktoMessage::query()->where('direction', 'outgoing')->count())->toBe(0)
+        ->and(TalktoDispatchIntent::query()->count())->toBe(0)
+        ->and(DB::table('jobs')->count())->toBe(0);
+});
+
 test('postcommit interruption retains an executable frozen callback and recovery never calls the original handler', function (): void {
     reliableCallbackEnable();
     $incoming = reliableCallbackIncoming('postcommit-recovery');

@@ -73,38 +73,77 @@ test('independent mysql workers preserve operational claims under controlled rac
                 $db->table($table)->delete();
             }
 
-            return (int) $db->table('talkto_messages')->insertGetId([
-                'message_id' => 'concurrency-'.$kind,
+            $overallStatus = match ($kind) {
+                'retry' => 'failed_retryable',
+                'orphan' => 'waiting_to_send',
+                'dead-letter' => 'failed_final',
+                default => 'sending',
+            };
+            $transportStatus = match ($kind) {
+                'retry' => 'failed',
+                'orphan' => 'pending',
+                default => $overallStatus,
+            };
+            $hasLock = ! in_array($kind, ['retry', 'dead-letter'], true);
+            $messageId = 'concurrency-'.$kind;
+            $id = (int) $db->table('talkto_messages')->insertGetId([
+                'message_id' => $messageId,
                 'direction' => 'outgoing', 'source_service' => 'base', 'target_service' => 'website', 'command' => 'domain.sync',
-                'overall_status' => $kind === 'retry' ? 'failed_retryable' : ($kind === 'orphan' ? 'waiting_to_send' : 'sending'),
-                'transport_status' => $kind === 'retry' ? 'failed' : ($kind === 'orphan' ? 'pending' : 'sending'),
+                'overall_status' => $overallStatus,
+                'transport_status' => $transportStatus,
                 'retry_count' => 2, 'attempts' => $kind === 'exhausted' ? 5 : 2, 'max_attempts' => 5,
                 'next_retry_at' => $kind === 'retry' ? '2026-10-28 11:00:00' : null,
                 'next_attempt_at' => $kind === 'retry' ? '2026-10-28 11:00:00' : null,
-                'locked_at' => $kind === 'retry' ? null : '2026-10-28 10:00:00',
-                'locked_by' => $kind === 'retry' ? null : ($kind === 'orphan' ? 'dispatch-claim:old-worker:orphan' : 'sender:old-worker'),
+                'locked_at' => $hasLock ? '2026-10-28 10:00:00' : null,
+                'locked_by' => match ($kind) {
+                    'retry', 'dead-letter' => null,
+                    'orphan' => 'dispatch-claim:old-worker:orphan',
+                    default => 'sender:old-worker',
+                },
                 'payload' => json_encode(['synthetic' => str_repeat('x', 256 * 1024)], JSON_THROW_ON_ERROR),
                 'created_at' => '2026-10-28 09:00:00', 'updated_at' => '2026-10-28 11:00:00',
             ]);
+
+            if ($kind === 'dead-letter') {
+                $db->table('talkto_dead_letters')->insert([
+                    'talkto_message_id' => $id,
+                    'message_id' => $messageId,
+                    'direction' => 'outgoing',
+                    'status' => 'open',
+                    'created_at' => '2026-10-28 11:00:00',
+                ]);
+            }
+
+            return $id;
         };
         $state = fn (int $id): array => (array) $db->table('talkto_messages')->where('id', $id)
             ->first(['id', 'overall_status', 'transport_status', 'retry_count', 'attempts', 'next_retry_at', 'next_attempt_at', 'locked_at', 'locked_by']);
         $eventCount = fn (int $id, string $type): int => $db->table('talkto_events')->where('talkto_message_id', $id)->where('event_type', $type)->count();
 
-        // Scenarios 1, 4 and 8: both processes select the same key before either
-        // claims it. A then holds the actual row lock while B waits in MySQL.
+        // Both processes select the same candidate before either claims it.
+        // A then holds the message row lock while B waits in MySQL.
         foreach ([
             ['retry-contention', 'retry', 'retry'],
             ['recovery-contention', 'processing', 'recover'],
             ['exhausted-recovery-contention', 'exhausted', 'recover'],
+            ['forced-dead-letter-contention', 'dead-letter', 'dlq'],
         ] as [$scenario, $kind, $operation]) {
             $id = $seed($kind);
-            $a = $start($scenario.'-a', $operation, ['pause_after_selection' => true, 'pause_after_lock' => true]);
-            $b = $start($scenario.'-b', $operation, ['pause_after_selection' => true]);
+            $deadLetterId = $operation === 'dlq'
+                ? (int) $db->table('talkto_dead_letters')->where('talkto_message_id', $id)->value('id')
+                : null;
+            $options = ['pause_after_selection' => true, 'dead_letter_id' => $deadLetterId];
+            $a = $start($scenario.'-a', $operation, [...$options, 'pause_after_lock' => true]);
+            $b = $start($scenario.'-b', $operation, $options);
             $selectedA = operationalConcurrencyAwait($directory, $scenario.'-a', 'selected', $a);
             $selectedB = operationalConcurrencyAwait($directory, $scenario.'-b', 'selected', $b);
-            operationalConcurrencyAssertNarrow($selectedA, $operation);
-            operationalConcurrencyAssertNarrow($selectedB, $operation);
+            if ($operation === 'dlq') {
+                expect($selectedA['bindings'])->toBe([$deadLetterId])
+                    ->and($selectedB['bindings'])->toBe([$deadLetterId]);
+            } else {
+                operationalConcurrencyAssertNarrow($selectedA, $operation);
+                operationalConcurrencyAssertNarrow($selectedB, $operation);
+            }
             touch($directory.'/'.$scenario.'-a.release-selection');
             $lockedA = operationalConcurrencyAwait($directory, $scenario.'-a', 'locked', $a);
             touch($directory.'/'.$scenario.'-b.release-selection');
@@ -118,7 +157,28 @@ test('independent mysql workers preserve operational claims under controlled rac
             $resultB = operationalConcurrencyFinish($directory, $scenario.'-b', $b);
             $dispatches = count($resultA['outgoing_dispatch_ids']) + count($resultB['outgoing_dispatch_ids']);
 
-            if ($kind === 'exhausted') {
+            if ($operation === 'dlq') {
+                $deadLetter = $db->table('talkto_dead_letters')->where('id', $deadLetterId)->first();
+                expect($resultA['outgoing_dispatch_ids'])->toBe([$id])
+                    ->and($resultB['outgoing_dispatch_ids'])->toBe([])
+                    ->and($resultA['summary'])->toContain('claimed=1 failed_claim=0')
+                    ->and($resultB['summary'])->toContain('claimed=0 failed_claim=1')
+                    ->and($state($id)['overall_status'])->toBe('waiting_to_send')
+                    ->and($state($id)['locked_by'])->toStartWith('dispatch-claim:dlq-command:')
+                    ->and($deadLetter->status)->toBe('reprocessing')
+                    ->and((int) $deadLetter->reprocess_count)->toBe(1)
+                    ->and($eventCount($id, 'dead_letter_reprocess_dispatched'))->toBe(1);
+
+                foreach ([$resultA, $resultB] as $result) {
+                    $locks = array_values(array_filter(
+                        array_column($result['queries'], 'sql'),
+                        fn (string $sql): bool => str_contains(strtolower($sql), 'for update')
+                    ));
+                    expect($locks)->toHaveCount(2)
+                        ->and($locks[0])->toContain('`talkto_messages`')
+                        ->and($locks[1])->toContain('`talkto_dead_letters`');
+                }
+            } elseif ($kind === 'exhausted') {
                 expect($dispatches)->toBe(0)
                     ->and($state($id)['overall_status'])->toBe('failed_final')
                     ->and($db->table('talkto_dead_letters')->where('talkto_message_id', $id)->count())->toBe(1)
@@ -217,7 +277,7 @@ test('independent mysql workers preserve operational claims under controlled rac
             $evidence['scenarios'][$scenario] = ['claimed' => $claimed, 'claimed_state' => $claimedState, 'workers' => array_values(array_filter([$resultA, $resultB])), 'final_state' => $state($id)];
         }
 
-        expect($evidence['scenarios'])->toHaveCount(11);
+        expect($evidence['scenarios'])->toHaveCount(12);
         $evidencePath = getenv('TALKTO_OPERATIONAL_CONCURRENCY_EVIDENCE_PATH');
 
         if (is_string($evidencePath) && $evidencePath !== '') {

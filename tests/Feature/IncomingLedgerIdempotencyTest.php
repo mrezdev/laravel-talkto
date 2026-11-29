@@ -8,10 +8,12 @@ use Mrezdev\LaravelTalkto\Contracts\TalktoIncomingCommandHandler;
 use Mrezdev\LaravelTalkto\Http\Controllers\TalktoReceiveController;
 use Mrezdev\LaravelTalkto\Jobs\ProcessIncomingTalktoMessage;
 use Mrezdev\LaravelTalkto\Models\TalktoAttempt;
+use Mrezdev\LaravelTalkto\Models\TalktoDeadLetter;
 use Mrezdev\LaravelTalkto\Models\TalktoEvent;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
 use Mrezdev\LaravelTalkto\Pipelines\ReceiveIncomingTalktoMessagePipeline;
 use Mrezdev\LaravelTalkto\Services\TalktoIncomingCommandResult;
+use Mrezdev\LaravelTalkto\Services\TalktoOutgoingEnvelopeBuilder;
 use Mrezdev\LaravelTalkto\Services\TalktoPayloadHasher;
 use Mrezdev\LaravelTalkto\Services\TalktoSignatureVerifier;
 
@@ -217,6 +219,62 @@ test('idempotency key after completed or succeeded incoming work returns already
     Queue::assertNotPushed(ProcessIncomingTalktoMessage::class);
 });
 
+test('resending a signed command with the same message id does not rerun its terminal handler', function (): void {
+    Queue::fake();
+    config([
+        'talkto.callbacks.enabled' => false,
+        'talkto.security.require_signature' => true,
+        'talkto.security.signature_version' => 'v2',
+        'talkto.security.accept_versions' => ['v2'],
+        'talkto.incoming.source.secret' => 'synthetic-incoming-ledger-secret',
+        'talkto.outgoing.testing' => ['url' => 'https://destination.invalid', 'secret' => 'synthetic-incoming-ledger-secret'],
+    ]);
+    $payload = ['operation' => 'terminal-incoming'];
+    $outgoing = new TalktoMessage([
+        'message_id' => 'terminal-incoming',
+        'source_service' => 'source',
+        'target_service' => 'testing',
+        'command' => 'domain.command',
+        'idempotency_key' => 'terminal-incoming-operation',
+        'payload' => $payload,
+        'payload_hash' => app(TalktoPayloadHasher::class)->hash($payload),
+    ]);
+    $builder = app(TalktoOutgoingEnvelopeBuilder::class);
+    $receive = function (TalktoMessage $message) use ($builder): JsonResponse {
+        $request = Request::create('/api/talkto/receive', 'POST', [], [], [], ['CONTENT_TYPE' => 'application/json'], json_encode($builder->buildEnvelope($message), JSON_THROW_ON_ERROR));
+        $request->headers->add($builder->buildHeaders($message));
+
+        return app(TalktoReceiveController::class)->__invoke($request, app(TalktoSignatureVerifier::class));
+    };
+
+    expect($receive($outgoing)->getStatusCode())->toBe(202);
+    $handler = new IncomingLedgerCountingHandler(TalktoIncomingCommandResult::failedFinal('Terminal handler failure.'));
+    Queue::pushed(ProcessIncomingTalktoMessage::class)->sole()->handle(new IncomingLedgerFixedResolver($handler));
+    $incoming = TalktoMessage::query()->sole();
+    $attempt = TalktoAttempt::query()->sole();
+    $deadLetter = TalktoDeadLetter::query()->sole();
+    expect($incoming->overall_status)->toBe('failed_final')
+        ->and($attempt->status)->toBe('failed_final');
+    $incomingBefore = $incoming->getRawOriginal();
+    $attemptBefore = $attempt->getRawOriginal();
+    $deadLetterBefore = $deadLetter->getRawOriginal();
+
+    $resend = $receive($outgoing);
+    expect($resend->getStatusCode())->toBe(200)
+        ->and($resend->getData(true))->toMatchArray([
+            'received' => true,
+            'duplicate' => true,
+            'status' => 'already_received',
+            'message_id' => $incoming->message_id,
+        ]);
+
+    Queue::assertPushed(ProcessIncomingTalktoMessage::class, 1);
+    expect($handler->calls)->toBe(1)
+        ->and(TalktoMessage::query()->sole()->getRawOriginal())->toBe($incomingBefore)
+        ->and(TalktoAttempt::query()->sole()->getRawOriginal())->toBe($attemptBefore)
+        ->and(TalktoDeadLetter::query()->sole()->getRawOriginal())->toBe($deadLetterBefore);
+});
+
 test('idempotency key is scoped by source target and command', function (): void {
     Queue::fake();
 
@@ -359,11 +417,13 @@ class IncomingLedgerCountingHandler implements TalktoIncomingCommandHandler
 {
     public int $calls = 0;
 
+    public function __construct(private readonly ?TalktoIncomingCommandResult $result = null) {}
+
     public function handle(TalktoMessage $message): TalktoIncomingCommandResult
     {
         $this->calls++;
 
-        return TalktoIncomingCommandResult::succeeded();
+        return $this->result ?? TalktoIncomingCommandResult::succeeded();
     }
 }
 
