@@ -12,14 +12,19 @@ use Mrezdev\LaravelTalkto\Enums\TalktoMessageStatus;
 use Mrezdev\LaravelTalkto\Exceptions\TalktoReliableCallbackPersistenceException;
 use Mrezdev\LaravelTalkto\Models\TalktoAttempt;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
+use Mrezdev\LaravelTalkto\Services\TalktoCurrentServiceGuard;
 use Mrezdev\LaravelTalkto\Services\TalktoDeadLetterQueue;
+use Mrezdev\LaravelTalkto\Services\TalktoDispatchClaimingService;
 use Mrezdev\LaravelTalkto\Services\TalktoIncomingCommandResolver;
 use Mrezdev\LaravelTalkto\Services\TalktoIncomingCommandResult;
+use Mrezdev\LaravelTalkto\Services\TalktoPayloadHasher;
+use Mrezdev\LaravelTalkto\Services\TalktoRecoveryEligibility;
 use Mrezdev\LaravelTalkto\Services\TalktoReliableCallbackService;
 use Mrezdev\LaravelTalkto\Services\TalktoRetryPolicy;
 use Mrezdev\LaravelTalkto\Support\TalktoDispatchTestHooks;
 use Mrezdev\LaravelTalkto\Support\TalktoModelConnection;
 use Mrezdev\LaravelTalkto\Support\TalktoModelResolver;
+use Mrezdev\LaravelTalkto\Support\TalktoRecoveryIdentity;
 use Mrezdev\LaravelTalkto\Support\TalktoReliableCallbackContext;
 use Mrezdev\LaravelTalkto\Support\TalktoSecurityRedactor;
 use Throwable;
@@ -49,6 +54,17 @@ class ProcessIncomingTalktoMessagePipeline
 
     private ?TalktoReliableCallbackService $reliableCallbacks = null;
 
+    /** @var array{claim_id: string, fingerprint: string, runtime: string}|null */
+    private ?array $controlledRecovery = null;
+
+    /** @param array{claim_id: string, fingerprint: string, runtime: string} $recovery */
+    public function processControlledRecovery(int $id, TalktoRetryPolicy $policy, array $recovery): void
+    {
+        $pipeline = clone $this;
+        $pipeline->controlledRecovery = $recovery;
+        $pipeline->process($id, retryPolicy: $policy);
+    }
+
     public function process(int $talktoMessageId, mixed $resolver = null, ?TalktoRetryPolicy $retryPolicy = null): void
     {
         $this->talktoMessageId = $talktoMessageId;
@@ -58,18 +74,21 @@ class ProcessIncomingTalktoMessagePipeline
         $retryPolicy ??= app(TalktoRetryPolicy::class);
 
         $messageClass = $this->messageModelClass();
-        $message = $messageClass::query()->find($this->talktoMessageId);
+        $query = $messageClass::query();
+        $message = ($this->controlledRecovery !== null ? $query->useWritePdo() : $query)->find($this->talktoMessageId);
 
         if (! $message) {
             return;
         }
 
         if ($message->direction !== TalktoMessageDirection::Incoming->value) {
-            $this->createSkippedAttempt(
-                $message,
-                'invalid_direction',
-                'Only incoming Talkto messages can be processed by this job.'
-            );
+            if ($this->controlledRecovery === null) {
+                $this->createSkippedAttempt(
+                    $message,
+                    'invalid_direction',
+                    'Only incoming Talkto messages can be processed by this job.'
+                );
+            }
 
             return;
         }
@@ -78,7 +97,18 @@ class ProcessIncomingTalktoMessagePipeline
             return;
         }
 
-        if (TalktoReliableCallbackService::required()) {
+        if ($this->controlledRecovery !== null) {
+            if ($resolver::class !== TalktoIncomingCommandResolver::class
+                || TalktoRecoveryEligibility::hasOpenTransaction($message->getConnection())) {
+                return;
+            }
+
+            $this->reliableContext = $this->approvedRecoveryRuntime($message);
+            if ($this->reliableContext === null) {
+                return;
+            }
+            $this->reliableCallbacks = app(TalktoReliableCallbackService::class);
+        } elseif (TalktoReliableCallbackService::required()) {
             $this->reliableCallbacks = app(TalktoReliableCallbackService::class);
             $this->reliableContext = $this->reliableCallbacks->preflight($message);
         }
@@ -117,7 +147,15 @@ class ProcessIncomingTalktoMessagePipeline
 
     private function isQueuedForProcessing(TalktoMessage $message, TalktoRetryPolicy $retryPolicy): bool
     {
-        if (TalktoReliableCallbackService::isProtected($message)) {
+        if ($this->controlledRecovery !== null) {
+            return str_starts_with($this->controlledRecovery['claim_id'], TalktoDispatchClaimingService::CONTROLLED_RECOVERY_PREFIX)
+                && $message->locked_by === $this->controlledRecovery['claim_id']
+                && $message->locked_at !== null
+                && TalktoDispatchClaimingService::isControlledHandlerFailure($message)
+                && $this->hasControlledIdentity($message);
+        }
+
+        if (TalktoReliableCallbackService::isProtected($message) || TalktoDispatchClaimingService::isControlledRecoveryClaim($message)) {
             return false;
         }
         if (
@@ -132,8 +170,28 @@ class ProcessIncomingTalktoMessagePipeline
             || ($retryPolicy->canRetry($message) && $retryPolicy->isDue($message));
     }
 
+    private function hasControlledIdentity(TalktoMessage $message): bool
+    {
+        return $this->controlledRecovery !== null
+            && app(TalktoCurrentServiceGuard::class)->ownsIncoming($message)
+            && hash_equals($this->controlledRecovery['fingerprint'], TalktoRecoveryIdentity::fromMessage($message)->fingerprint)
+            && is_string($message->payload_hash)
+            && hash_equals($message->payload_hash, app(TalktoPayloadHasher::class)->hash($message->payload));
+    }
+
+    private function approvedRecoveryRuntime(TalktoMessage $message, bool $handlerBoundary = true): ?TalktoReliableCallbackContext
+    {
+        $runtime = app(TalktoRecoveryEligibility::class)->incomingRuntime($message, $handlerBoundary);
+
+        return $runtime !== null && hash_equals($this->controlledRecovery['runtime'] ?? '', $runtime[1]) ? $runtime[2] : null;
+    }
+
     private function processorLockName(): string
     {
+        if ($this->controlledRecovery !== null) {
+            return TalktoReliableCallbackService::controlledProcessingClaim($this->controlledRecovery['claim_id']);
+        }
+
         if ($this->reliableContext !== null) {
             return TalktoReliableCallbackService::LOCK_PREFIX.Str::uuid();
         }
@@ -160,15 +218,27 @@ class ProcessIncomingTalktoMessagePipeline
             $hook = $callbacks->hookContext($message, $attempt);
             TalktoDispatchTestHooks::fire('reliable_callback.before_handler', $hook);
             $callbacks->assertContext($context);
-            $context->connection->transaction(fn () => $callbacks->lockResult($context, $message, $attempt));
+            if ($this->controlledRecovery !== null
+                && (TalktoRecoveryEligibility::hasOpenTransaction($context->connection) || $this->approvedRecoveryRuntime($message) === null)) {
+                throw new \RuntimeException('The approved incoming recovery runtime changed before handler execution.');
+            }
+            [$current] = $context->connection->transaction(fn () => $callbacks->lockResult($context, $message, $attempt));
+            if ($this->controlledRecovery !== null && ! $this->hasControlledIdentity($current)) {
+                throw new \RuntimeException('The incoming recovery message changed before handler execution.');
+            }
             $failure = null;
             $result = null;
             try {
                 $handler = $resolver->resolve($message);
+                if ($this->controlledRecovery !== null
+                    && ($handler::class !== app(TalktoRecoveryEligibility::class)->controlledIncomingHandlerClass($message)
+                        || $this->approvedRecoveryRuntime($message) === null)) {
+                    throw new TalktoReliableCallbackPersistenceException('The approved incoming handler binding changed.');
+                }
                 $result = $handler->handle($message);
                 $returned = true;
             } catch (Throwable $throwable) {
-                if ($throwable instanceof TalktoReliableCallbackPersistenceException) {
+                if ($throwable instanceof TalktoReliableCallbackPersistenceException || $this->controlledRecovery !== null) {
                     throw $throwable;
                 }
                 $failure = $throwable;
@@ -179,10 +249,19 @@ class ProcessIncomingTalktoMessagePipeline
                 throw new \RuntimeException('A reliable handler must finish its own transactions before result persistence.');
             }
             $snapshot = $failure === null ? $callbacks->freezeResult($result) : null;
+            if ($this->controlledRecovery !== null && $snapshot !== null
+                && ! $snapshot->isSucceeded() && ! $snapshot->isSkipped() && $snapshot->isRetryable()) {
+                // The operator allowance permits one handler execution. Keep the
+                // actual result data while reporting its final, unscheduled status.
+                $snapshot = new TalktoIncomingCommandResult(false, false, $snapshot->errorClass(), $snapshot->errorMessage(), $snapshot->result(), $snapshot->meta());
+            }
             $context->connection->transaction(function () use ($callbacks, $context, $message, $attempt, $snapshot, $failure, $retryPolicy, $hook): void {
                 [$locked, $lockedAttempt] = $callbacks->lockResult($context, $message, $attempt);
                 TalktoDispatchTestHooks::fire('reliable_callback.before_result_persistence', $hook);
                 $callbacks->assertContext($context);
+                if ($this->controlledRecovery !== null && ! $this->hasControlledIdentity($locked)) {
+                    throw new \RuntimeException('The incoming recovery message changed before result persistence.');
+                }
                 if ($failure !== null) {
                     $result = $this->applyUnexpectedFailure($locked, $lockedAttempt, $failure, $retryPolicy);
                     if ($result === null) {
@@ -202,6 +281,9 @@ class ProcessIncomingTalktoMessagePipeline
                     throw new \RuntimeException('The reliable result message disappeared before callback persistence.');
                 }
                 $callbacks->assertPersistedResult($context, $current, $lockedAttempt);
+                if ($this->controlledRecovery !== null && ! $this->hasControlledIdentity($current)) {
+                    throw new \RuntimeException('The persisted incoming recovery result changed its identity.');
+                }
                 $callbacks->persistForAttempt($context, $current, $result, $lockedAttempt);
                 TalktoDispatchTestHooks::fire('reliable_callback.before_commit', $hook);
                 $callbacks->assertContext($context);
@@ -258,16 +340,22 @@ class ProcessIncomingTalktoMessagePipeline
             }
 
             if ($message->direction !== TalktoMessageDirection::Incoming->value) {
-                $this->createSkippedAttempt(
-                    $message,
-                    'invalid_direction',
-                    'Only incoming Talkto messages can be processed by this job.'
-                );
+                if ($this->controlledRecovery === null) {
+                    $this->createSkippedAttempt(
+                        $message,
+                        'invalid_direction',
+                        'Only incoming Talkto messages can be processed by this job.'
+                    );
+                }
 
                 return null;
             }
 
             if (! $this->isQueuedForProcessing($message, $retryPolicy)) {
+                return null;
+            }
+
+            if ($this->controlledRecovery !== null && $this->approvedRecoveryRuntime($message, false) === null) {
                 return null;
             }
 
@@ -301,6 +389,7 @@ class ProcessIncomingTalktoMessagePipeline
                     'business_key' => $message->business_key,
                     'idempotency_key' => $message->idempotency_key,
                     ...($this->reliableContext !== null ? ['reliable_callback_claim' => $message->locked_by] : []),
+                    ...($this->controlledRecovery !== null ? ['recovery_claim_id' => $this->controlledRecovery['claim_id']] : []),
                 ],
             ]);
             $this->assertReliableCreated($attempt);
@@ -349,6 +438,9 @@ class ProcessIncomingTalktoMessagePipeline
     {
         $messageClass = $this->messageModelClass();
         $message = $messageClass::query()->find($message->id) ?? $message;
+        if (TalktoDispatchClaimingService::isControlledRecoveryClaim($message)) {
+            return;
+        }
 
         if (! config('talkto.callbacks.auto_dispatch', true)) {
             $this->recordAutoDispatchSkippedEvent($message);
@@ -391,7 +483,7 @@ class ProcessIncomingTalktoMessagePipeline
 
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeResult($message, $attempt)) {
                 return;
             }
 
@@ -445,7 +537,7 @@ class ProcessIncomingTalktoMessagePipeline
 
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeResult($message, $attempt)) {
                 return;
             }
 
@@ -507,7 +599,7 @@ class ProcessIncomingTalktoMessagePipeline
 
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeResult($message, $attempt)) {
                 return;
             }
 
@@ -585,7 +677,7 @@ class ProcessIncomingTalktoMessagePipeline
 
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeResult($message, $attempt)) {
                 return null;
             }
 
@@ -654,6 +746,17 @@ class ProcessIncomingTalktoMessagePipeline
 
             return $this->resultFromUnexpectedFailure($message, $throwable, $retryPolicy);
         });
+    }
+
+    private function mayFinalizeResult(TalktoMessage $message, ?TalktoAttempt $attempt): bool
+    {
+        if ($this->controlledRecovery === null) {
+            return ! TalktoDispatchClaimingService::isControlledRecoveryClaim($message);
+        }
+
+        return $attempt !== null && ($attempt->meta['recovery_claim_id'] ?? null) === $this->controlledRecovery['claim_id']
+            && $message->locked_by === TalktoReliableCallbackService::controlledProcessingClaim($this->controlledRecovery['claim_id'])
+            && (int) $message->getAttribute('attempts') === (int) $attempt->attempt_no;
     }
 
     private function resultFromUnexpectedFailure(TalktoMessage $message, Throwable $throwable, TalktoRetryPolicy $retryPolicy): IncomingCommandResultContract

@@ -21,6 +21,8 @@ class TalktoReliableCallbackService
 {
     public const LOCK_PREFIX = 'reliable-callback:';
 
+    public const CONTROLLED_LOCK_PREFIX = self::LOCK_PREFIX.'controlled-recovery:';
+
     private static array $active = [];
 
     public function __construct(
@@ -40,6 +42,11 @@ class TalktoReliableCallbackService
     {
         return str_starts_with((string) $message->locked_by, self::LOCK_PREFIX)
             || str_starts_with((string) $message->getRawOriginal('locked_by'), self::LOCK_PREFIX);
+    }
+
+    public static function controlledProcessingClaim(string $dispatchClaimId): string
+    {
+        return self::CONTROLLED_LOCK_PREFIX.substr($dispatchClaimId, strlen(TalktoDispatchClaimingService::CONTROLLED_RECOVERY_PREFIX));
     }
 
     private static function activeKey(TalktoMessage $message): string
@@ -206,6 +213,10 @@ class TalktoReliableCallbackService
             || (int) $lockedAttempt->attempt_no !== (int) $locked->getAttribute('attempts') || $lockedAttempt->message_id !== $message->message_id
             || ($lockedAttempt->meta['reliable_callback_claim'] ?? null) !== $message->locked_by) {
             throw new RuntimeException('The reliable callback processing result lost its ownership fence.');
+        }
+        if (str_starts_with((string) $locked->locked_by, self::CONTROLLED_LOCK_PREFIX)
+            && ($lockedAttempt->meta['recovery_claim_id'] ?? null) !== TalktoDispatchClaimingService::CONTROLLED_RECOVERY_PREFIX.substr($locked->locked_by, strlen(self::CONTROLLED_LOCK_PREFIX))) {
+            throw new RuntimeException('The reliable processing attempt does not match its recovery claim.');
         }
         $this->assertMessageIdentity($context, $locked);
 
@@ -395,7 +406,7 @@ class TalktoReliableCallbackService
                 if (! $incoming instanceof TalktoMessage || $incoming->message_id !== $message->message_id || ! $this->guard->ownsIncoming($incoming)) {
                     throw new RuntimeException('The reliable callback incoming binding is unavailable.');
                 }
-                if (self::isProtected($incoming)) {
+                if (self::isProtected($incoming) || TalktoDispatchClaimingService::isControlledRecoveryClaim($incoming)) {
                     throw new TalktoReliableCallbackPersistenceException('The durable incoming processing claim has not committed a result; manual callback publication is unsafe.');
                 }
 

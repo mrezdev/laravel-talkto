@@ -220,6 +220,25 @@ class TalktoRetryPolicy
         ?string $errorMessage = null,
         ?int $httpStatus = null
     ): TalktoMessage {
+        $message->forceFill([
+            ...$this->finalFailureAttributes($message, $statusColumn, $errorMessage, $httpStatus),
+            'locked_at' => null,
+            'locked_by' => null,
+        ])->save();
+
+        return $message;
+    }
+
+    /** @internal The controlled sender must still own the locked row. */
+    public function markControlledDeliveryUncertain(TalktoMessage $message, ?string $errorMessage, ?int $httpStatus): void
+    {
+        $message->forceFill($this->finalFailureAttributes($message, 'transport_status', $errorMessage, $httpStatus) + [
+            'last_http_status' => $httpStatus,
+        ])->save();
+    }
+
+    private function finalFailureAttributes(TalktoMessage $message, string $statusColumn, ?string $errorMessage, ?int $httpStatus): array
+    {
         $finalStatus = $this->finalFailureStatus($message);
         $attributes = [
             $statusColumn => $finalStatus,
@@ -230,17 +249,13 @@ class TalktoRetryPolicy
             'last_http_status' => $httpStatus,
             'last_error' => $this->excerpt($errorMessage),
             'failed_at' => now(),
-            'locked_at' => null,
-            'locked_by' => null,
         ];
 
         if ($httpStatus === null) {
             unset($attributes['last_http_status']);
         }
 
-        $message->forceFill($attributes)->save();
-
-        return $message;
+        return $attributes;
     }
 
     private function hasRetryableStatus(TalktoMessage $message): bool

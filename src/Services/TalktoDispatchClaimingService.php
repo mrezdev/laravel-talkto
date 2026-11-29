@@ -12,6 +12,8 @@ use Mrezdev\LaravelTalkto\Support\TalktoDispatchClaim;
 use Mrezdev\LaravelTalkto\Support\TalktoDispatchTestHooks;
 use Mrezdev\LaravelTalkto\Support\TalktoModelConnection;
 use Mrezdev\LaravelTalkto\Support\TalktoModelResolver;
+use Mrezdev\LaravelTalkto\Support\TalktoRecoveryIdentity;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -20,6 +22,8 @@ use Throwable;
 class TalktoDispatchClaimingService
 {
     private const CLAIM_PREFIX = 'dispatch-claim:';
+
+    public const CONTROLLED_RECOVERY_PREFIX = self::CLAIM_PREFIX.'controlled-recovery:';
 
     public function __construct(
         private readonly TalktoRetryPolicy $retryPolicy,
@@ -53,6 +57,10 @@ class TalktoDispatchClaimingService
 
             if (TalktoReliableCallbackService::isProtected($locked)) {
                 return TalktoDispatchClaim::skipped($operation, 'reliable_callback_investigation_required', $locked);
+            }
+
+            if (self::isControlledRecoveryClaim($locked)) {
+                return TalktoDispatchClaim::skipped($operation, 'active_claim', $locked);
             }
 
             $decision = $this->retryPolicy->decisionFor($locked)->toArray();
@@ -166,6 +174,81 @@ class TalktoDispatchClaimingService
         });
     }
 
+    /**
+     * The caller holds the message row lock in the allowance transaction.
+     */
+    public function claimControlledRecovery(TalktoMessage $locked): TalktoDispatchClaim
+    {
+        if ($locked->getConnection()->transactionLevel() !== 1
+            || ! $this->currentServiceGuard->owns($locked)
+            || ! $this->isControlledTerminalFailure($locked)
+            || $locked->locked_by !== null
+            || $locked->locked_at !== null) {
+            throw new RuntimeException('The message cannot be claimed for controlled recovery.');
+        }
+
+        $operation = 'controlled-recovery';
+        $claimId = $this->newClaimId($operation);
+        $previous = ['locked_at' => $locked->locked_at, 'locked_by' => $locked->locked_by];
+        $identity = TalktoRecoveryIdentity::fromMessage($locked)->fingerprint;
+
+        // Only the job carrying this claim may admit the terminal row for sending.
+        if (! $locked->forceFill(['locked_at' => now(), 'locked_by' => $claimId])->save()) {
+            throw new RuntimeException('The controlled recovery claim could not be stored.');
+        }
+
+        $saved = $locked->fresh();
+        if (! $saved instanceof TalktoMessage || $saved->locked_by !== $claimId || $saved->locked_at === null
+            || ! $this->isControlledTerminalFailure($saved)
+            || ! hash_equals($identity, TalktoRecoveryIdentity::fromMessage($saved)->fingerprint)) {
+            throw new RuntimeException('The stored controlled recovery claim did not match the original message.');
+        }
+
+        return TalktoDispatchClaim::claimed($operation, $saved, $claimId, $previous);
+    }
+
+    public static function isControlledRecoveryClaim(TalktoMessage $message): bool
+    {
+        $lock = (string) $message->locked_by;
+
+        return str_starts_with($lock, self::CONTROLLED_RECOVERY_PREFIX)
+            || str_starts_with($lock, TalktoReliableCallbackService::CONTROLLED_LOCK_PREFIX);
+    }
+
+    private function isControlledTerminalFailure(TalktoMessage $message): bool
+    {
+        return match ($message->direction) {
+            TalktoMessageDirection::Outgoing->value => self::isControlledTransportFailure($message),
+            TalktoMessageDirection::Incoming->value => self::isControlledHandlerFailure($message),
+            default => false,
+        };
+    }
+
+    public static function isControlledHandlerFailure(TalktoMessage $message): bool
+    {
+        return $message->isIncoming()
+            && $message->overall_status === TalktoMessageStatus::FailedFinal->value
+            && $message->destination_action_status === TalktoMessageStatus::FailedFinal->value
+            && $message->destination_receive_status === TalktoMessageStatus::Received->value
+            && $message->transport_status === null
+            && $message->sent_at === null
+            && $message->next_retry_at === null
+            && $message->next_attempt_at === null
+            && $message->completed_at === null;
+    }
+
+    public static function isControlledTransportFailure(TalktoMessage $message): bool
+    {
+        return $message->overall_status === TalktoMessageStatus::FailedFinal->value
+            && $message->transport_status === TalktoMessageStatus::FailedFinal->value
+            && $message->next_retry_at === null
+            && $message->next_attempt_at === null
+            && $message->destination_receive_status === null
+            && $message->destination_action_status === null
+            && $message->sent_at === null
+            && $message->completed_at === null;
+    }
+
     public function claimStaleRecovery(TalktoMessage $message, int $olderThanMinutes, string $operation): TalktoDispatchClaim
     {
         $messageClass = $this->messageModelClass();
@@ -188,6 +271,10 @@ class TalktoDispatchClaimingService
 
             if (TalktoReliableCallbackService::isProtected($locked)) {
                 return TalktoDispatchClaim::skipped($operation, 'reliable_callback_investigation_required', $locked);
+            }
+
+            if (self::isControlledRecoveryClaim($locked)) {
+                return TalktoDispatchClaim::skipped($operation, 'controlled_recovery_investigation_required', $locked);
             }
 
             if (! $this->isStillStale($locked, $olderThanMinutes)) {
@@ -239,9 +326,10 @@ class TalktoDispatchClaimingService
                 return false;
             }
 
-            $message->forceFill($claim->previousMessageAttributes)->save();
+            $controlled = self::isControlledRecoveryClaim($message);
+            $saved = $message->forceFill($claim->previousMessageAttributes)->save();
 
-            return true;
+            return ! $controlled || $saved;
         });
     }
 

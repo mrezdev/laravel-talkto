@@ -23,10 +23,31 @@ class ProcessIncomingTalktoMessage implements ShouldQueue
 
     public int $tries = 1;
 
+    /** @var array{claim_id: string, fingerprint: string, runtime: string}|null */
+    private ?array $controlledRecovery = null;
+
     public function __construct(public int $talktoMessageId) {}
+
+    public static function forControlledRecovery(int $id, string $claimId, string $fingerprint, string $runtime): self
+    {
+        $job = new self($id);
+        $job->controlledRecovery = ['claim_id' => $claimId, 'fingerprint' => $fingerprint, 'runtime' => $runtime];
+
+        return $job;
+    }
 
     public function handle(mixed $resolver = null, ?TalktoRetryPolicy $retryPolicy = null): void
     {
+        if ($this->controlledRecovery !== null) {
+            $pipeline = app(ProcessIncomingTalktoMessagePipeline::class);
+            $retryPolicy ??= app(TalktoRetryPolicy::class);
+            if ($pipeline::class === ProcessIncomingTalktoMessagePipeline::class && $retryPolicy::class === TalktoRetryPolicy::class) {
+                $pipeline->processControlledRecovery($this->talktoMessageId, $retryPolicy, $this->controlledRecovery);
+            }
+
+            return;
+        }
+
         $message = $this->findMessage();
         $guard = app(TalktoCurrentServiceGuard::class);
 

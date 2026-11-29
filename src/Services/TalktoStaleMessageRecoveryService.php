@@ -123,7 +123,8 @@ class TalktoStaleMessageRecoveryService
                 $query->where(function ($query): void {
                     $query->where('direction', TalktoMessageDirection::Outgoing->value)
                         ->where('overall_status', TalktoMessageStatus::Sending->value)
-                        ->where('transport_status', TalktoMessageStatus::Sending->value);
+                        ->where('transport_status', TalktoMessageStatus::Sending->value)
+                        ->where(fn ($locks) => $locks->whereNull('locked_by')->orWhere('locked_by', 'not like', TalktoDispatchClaimingService::CONTROLLED_RECOVERY_PREFIX.'%'));
                 })->orWhere(function ($query): void {
                     $query->where('direction', TalktoMessageDirection::Incoming->value)
                         ->where('overall_status', TalktoMessageStatus::Processing->value)
@@ -246,7 +247,7 @@ class TalktoStaleMessageRecoveryService
 
     private function isStillStale(TalktoMessage $message, int $olderThanMinutes): bool
     {
-        if (TalktoReliableCallbackService::isProtected($message)) {
+        if (TalktoReliableCallbackService::isProtected($message) || TalktoDispatchClaimingService::isControlledRecoveryClaim($message)) {
             return false;
         }
         if ($message->locked_at === null || $message->locked_at->greaterThan(now()->subMinutes($olderThanMinutes))) {

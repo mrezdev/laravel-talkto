@@ -3,6 +3,7 @@
 namespace Mrezdev\LaravelTalkto\Services;
 
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Mrezdev\LaravelTalkto\Enums\TalktoMessageStatus;
 use Mrezdev\LaravelTalkto\Support\TalktoModelConnection;
 use Mrezdev\LaravelTalkto\Support\TalktoModelResolver;
@@ -120,9 +121,8 @@ class TalktoPruningService
     {
         $messageClass = $this->messageModelClass();
 
-        $messages = $messageClass::query()
+        $messages = $this->prunableMessages($messageClass)
             ->where('created_at', '<=', $cutoff)
-            ->whereIn('overall_status', self::TERMINAL_MESSAGE_STATUSES)
             ->orderBy('created_at')
             ->limit($limit)
             ->get(['id', 'message_id']);
@@ -150,9 +150,8 @@ class TalktoPruningService
         );
 
         return TalktoModelConnection::transaction($messageClass, function () use ($messageClass, $ids, $result): array {
-            $messages = $messageClass::query()
+            $messages = $this->prunableMessages($messageClass)
                 ->whereKey($ids)
-                ->whereIn('overall_status', self::TERMINAL_MESSAGE_STATUSES)
                 ->get(['id', 'message_id']);
 
             $ids = $messages->pluck('id')->all();
@@ -165,13 +164,21 @@ class TalktoPruningService
             $result['related_attempts_deleted'] = $this->deleteRelated($this->attemptModelClass(), $ids, $messageIds);
             $result['related_events_deleted'] = $this->deleteRelated($this->eventModelClass(), $ids, $messageIds);
             $result['related_dead_letters_deleted'] = $this->deleteRelated($this->deadLetterModelClass(), $ids, $messageIds);
-            $result['deleted'] = $messageClass::query()
+            $result['deleted'] = $this->prunableMessages($messageClass)
                 ->whereKey($ids)
-                ->whereIn('overall_status', self::TERMINAL_MESSAGE_STATUSES)
                 ->delete();
 
             return $result;
         });
+    }
+
+    private function prunableMessages(string $messageClass): Builder
+    {
+        return $messageClass::query()
+            ->whereIn('overall_status', self::TERMINAL_MESSAGE_STATUSES)
+            ->where(fn ($locks) => $locks->whereNull('locked_by')->orWhere(fn ($other) => $other
+                ->where('locked_by', 'not like', TalktoDispatchClaimingService::CONTROLLED_RECOVERY_PREFIX.'%')
+                ->where('locked_by', 'not like', TalktoReliableCallbackService::CONTROLLED_LOCK_PREFIX.'%')));
     }
 
     private function deleteRelated(string $modelClass, array $messageDatabaseIds, array $messageIds): int

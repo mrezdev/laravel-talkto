@@ -62,8 +62,13 @@ test('signed callback peers interoperate without requiring reliable mode at the 
             ->and($wires[1]['envelope']['message_id'])->toStartWith('cb-a-');
     }
     $observed = retryReceiverChild(['receiver' => $receiver, 'reliable_enabled' => $receiverReliable, 'original_message_id' => $id, 'callbacks' => $wires]);
+    $baselineHash = '3904022b33dba526a0ad8244e8d4cbcb6d312f998fdccfb4fd3bd24ff0d4933e';
+    $expectedHash = $receiver === 'baseline'
+        ? $baselineHash
+        : hash_file('sha256', __DIR__.'/../../src/Services/TalktoResultCallbackReceiver.php');
 
-    expect($observed['receiver_sha256'])->toBe('3904022b33dba526a0ad8244e8d4cbcb6d312f998fdccfb4fd3bd24ff0d4933e')
+    expect($observed['baseline_receiver_sha256'])->toBe($baselineHash)
+        ->and($observed['receiver_sha256'])->toBe($expectedHash)
         ->and($observed['pid'])->not->toBe(getmypid())
         ->and($observed['database'])->toBe('sqlite')
         ->and($observed['reliable_enabled'])->toBe($receiverReliable)

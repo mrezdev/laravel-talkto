@@ -11,13 +11,20 @@ use Mrezdev\LaravelTalkto\Exceptions\TalktoInvalidEnvelopeFieldException;
 use Mrezdev\LaravelTalkto\Models\TalktoAttempt;
 use Mrezdev\LaravelTalkto\Models\TalktoEvent;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
+use Mrezdev\LaravelTalkto\Services\LaravelTalktoHttpClient;
+use Mrezdev\LaravelTalkto\Services\TalktoControlledDeliveryOutcome;
+use Mrezdev\LaravelTalkto\Services\TalktoCurrentServiceGuard;
 use Mrezdev\LaravelTalkto\Services\TalktoDeadLetterQueue;
+use Mrezdev\LaravelTalkto\Services\TalktoDispatchClaimingService;
 use Mrezdev\LaravelTalkto\Services\TalktoEnvelopeFieldValidator;
 use Mrezdev\LaravelTalkto\Services\TalktoOutgoingEnvelopeBuilder;
 use Mrezdev\LaravelTalkto\Services\TalktoPayloadHasher;
+use Mrezdev\LaravelTalkto\Services\TalktoRecoveryEligibility;
 use Mrezdev\LaravelTalkto\Services\TalktoRetryPolicy;
 use Mrezdev\LaravelTalkto\Support\TalktoModelConnection;
 use Mrezdev\LaravelTalkto\Support\TalktoModelResolver;
+use Mrezdev\LaravelTalkto\Support\TalktoRecoveryIdentity;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -27,30 +34,48 @@ class SendOutgoingTalktoMessagePipeline
 {
     private int $talktoMessageId;
 
+    /** @var array{claim_id: string, fingerprint: string, callback: bool, runtime: string}|null */
+    private ?array $controlledRecovery = null;
+
     public function __construct(private ?TalktoHttpClient $httpClient = null) {}
+
+    /** @param array{claim_id: string, fingerprint: string, callback: bool, runtime: string} $recovery */
+    public function sendControlledRecovery(int $id, TalktoOutgoingEnvelopeBuilder $builder, TalktoRetryPolicy $policy, array $recovery): void
+    {
+        $pipeline = clone $this;
+        if ($pipeline->httpClient()::class !== LaravelTalktoHttpClient::class) {
+            return;
+        }
+
+        $pipeline->controlledRecovery = $recovery;
+        $pipeline->send($id, $builder, $policy);
+    }
 
     public function send(int $talktoMessageId, TalktoOutgoingEnvelopeBuilder $builder, ?TalktoRetryPolicy $retryPolicy = null): void
     {
         $this->talktoMessageId = $talktoMessageId;
         $retryPolicy ??= app(TalktoRetryPolicy::class);
         $messageClass = $this->messageModelClass();
-        $message = $messageClass::query()->find($this->talktoMessageId);
+        $query = $messageClass::query();
+        $message = ($this->controlledRecovery === null ? $query : $query->useWritePdo())->find($this->talktoMessageId);
 
-        if (! $message) {
+        if (! $message || ($this->controlledRecovery !== null && TalktoRecoveryEligibility::hasOpenTransaction($message->getConnection()))) {
             return;
         }
 
         if ($message->direction !== TalktoMessageDirection::Outgoing->value) {
-            $this->createSkippedAttempt(
-                $message,
-                'invalid_direction',
-                'Only outgoing Talkto messages can be sent by this job.'
-            );
+            if ($this->controlledRecovery === null) {
+                $this->createSkippedAttempt(
+                    $message,
+                    'invalid_direction',
+                    'Only outgoing Talkto messages can be sent by this job.'
+                );
+            }
 
             return;
         }
 
-        if (! $this->isSendable($message, $retryPolicy)) {
+        if (! $this->isSendable($message, $retryPolicy, $builder)) {
             return;
         }
 
@@ -58,7 +83,7 @@ class SendOutgoingTalktoMessagePipeline
             return;
         }
 
-        $sending = $this->markSending($retryPolicy);
+        $sending = $this->markSending($retryPolicy, $builder);
 
         if ($sending === null) {
             return;
@@ -70,6 +95,12 @@ class SendOutgoingTalktoMessagePipeline
             return;
         }
 
+        if ($this->controlledRecovery !== null
+            && (TalktoRecoveryEligibility::hasOpenTransaction($message->getConnection()) || ! $this->hasApprovedRecoveryRuntime($message))) {
+            return;
+        }
+
+        $responseReceived = false;
         try {
             $endpoint = $builder->endpointFor($message);
             $envelope = $builder->buildEnvelope($message);
@@ -82,6 +113,7 @@ class SendOutgoingTalktoMessagePipeline
             $response = $client instanceof TalktoHttpClientWithOptions
                 ? $client->postWithOptions($endpoint, $headers, $envelope, $timeout, $httpOptions)
                 : $client->post($endpoint, $headers, $envelope, $timeout);
+            $responseReceived = true;
 
             if ($response->successful()) {
                 $this->applySuccessfulResponse($message, $attempt, $response, $retryPolicy, $isResultCallbackMessage);
@@ -91,8 +123,16 @@ class SendOutgoingTalktoMessagePipeline
 
             $this->applyFailedResponse($message, $attempt, $response, $retryPolicy);
         } catch (TalktoInvalidEnvelopeFieldException $throwable) {
+            if ($this->controlledRecovery !== null && $responseReceived) {
+                throw $throwable;
+            }
+
             $this->applyInvalidEnvelopeFieldFailure($message, $attempt, $retryPolicy, $throwable);
         } catch (Throwable $throwable) {
+            if ($this->controlledRecovery !== null && $responseReceived) {
+                throw $throwable;
+            }
+
             $this->applyUnexpectedFailure($message, $attempt, $throwable, $retryPolicy);
         }
     }
@@ -156,8 +196,12 @@ class SendOutgoingTalktoMessagePipeline
         return true;
     }
 
-    private function isSendable(TalktoMessage $message, TalktoRetryPolicy $retryPolicy): bool
+    private function isSendable(TalktoMessage $message, TalktoRetryPolicy $retryPolicy, ?TalktoOutgoingEnvelopeBuilder $builder = null): bool
     {
+        if ($this->controlledRecovery !== null) {
+            return $builder !== null && $this->canStartControlledRecovery($message, $builder, $retryPolicy);
+        }
+
         if (in_array($message->overall_status, [
             TalktoMessageStatus::Sending->value,
             TalktoMessageStatus::Sent->value,
@@ -169,9 +213,39 @@ class SendOutgoingTalktoMessagePipeline
             return false;
         }
 
+        if (TalktoDispatchClaimingService::isControlledRecoveryClaim($message)) {
+            return false;
+        }
+
         return in_array($message->overall_status, [TalktoMessageStatus::WaitingToSend->value], true)
             || in_array($message->transport_status, [TalktoMessageStatus::Pending->value], true)
             || ($retryPolicy->canRetry($message) && $retryPolicy->isDue($message));
+    }
+
+    private function canStartControlledRecovery(TalktoMessage $message, TalktoOutgoingEnvelopeBuilder $builder, TalktoRetryPolicy $retryPolicy): bool
+    {
+        return $this->controlledRecovery !== null
+            && TalktoDispatchClaimingService::isControlledRecoveryClaim($message)
+            && $message->locked_by === $this->controlledRecovery['claim_id']
+            && $message->locked_at !== null
+            && TalktoDispatchClaimingService::isControlledTransportFailure($message)
+            && app(TalktoCurrentServiceGuard::class)->ownsOutgoing($message)
+            && $builder->isResultCallbackMessage($message) === $this->controlledRecovery['callback']
+            && ! $retryPolicy->canScheduleRetry($message)
+            && $retryPolicy->finalFailureStatus($message) === TalktoMessageStatus::FailedFinal->value
+            && hash_equals($this->controlledRecovery['fingerprint'], TalktoRecoveryIdentity::fromMessage($message)->fingerprint)
+            && $this->hasApprovedRecoveryRuntime($message);
+    }
+
+    private function hasApprovedRecoveryRuntime(TalktoMessage $message): bool
+    {
+        if ($this->controlledRecovery === null) {
+            return true;
+        }
+
+        $route = app(TalktoRecoveryEligibility::class)->runtime($message, $this->controlledRecovery['callback']);
+
+        return $route !== null && hash_equals($this->controlledRecovery['runtime'], $route[1]);
     }
 
     private function senderLockName(): string
@@ -204,7 +278,7 @@ class SendOutgoingTalktoMessagePipeline
         ]);
     }
 
-    private function markSending(TalktoRetryPolicy $retryPolicy): ?array
+    private function markSending(TalktoRetryPolicy $retryPolicy, TalktoOutgoingEnvelopeBuilder $builder): ?array
     {
         $messageClass = $this->messageModelClass();
         $attemptClass = $this->attemptModelClass();
@@ -212,7 +286,7 @@ class SendOutgoingTalktoMessagePipeline
 
         TalktoModelConnection::assertSameConnection($messageClass, $attemptClass, $eventClass);
 
-        return TalktoModelConnection::transaction($messageClass, function () use ($messageClass, $attemptClass, $eventClass, $retryPolicy): ?array {
+        return TalktoModelConnection::transaction($messageClass, function () use ($messageClass, $attemptClass, $eventClass, $retryPolicy, $builder): ?array {
             $message = $messageClass::query()
                 ->whereKey($this->talktoMessageId)
                 ->lockForUpdate()
@@ -223,16 +297,18 @@ class SendOutgoingTalktoMessagePipeline
             }
 
             if ($message->direction !== TalktoMessageDirection::Outgoing->value) {
-                $this->createSkippedAttempt(
-                    $message,
-                    'invalid_direction',
-                    'Only outgoing Talkto messages can be sent by this job.'
-                );
+                if ($this->controlledRecovery === null) {
+                    $this->createSkippedAttempt(
+                        $message,
+                        'invalid_direction',
+                        'Only outgoing Talkto messages can be sent by this job.'
+                    );
+                }
 
                 return null;
             }
 
-            if (! $this->isSendable($message, $retryPolicy)) {
+            if (! $this->isSendable($message, $retryPolicy, $builder)) {
                 return null;
             }
 
@@ -244,7 +320,7 @@ class SendOutgoingTalktoMessagePipeline
             $businessKey = $message->business_key;
             $idempotencyKey = $message->idempotency_key;
 
-            $message->forceFill([
+            $saved = $message->forceFill([
                 'attempts' => $attemptNo,
                 'transport_status' => TalktoMessageStatus::Sending->value,
                 'overall_status' => TalktoMessageStatus::Sending->value,
@@ -252,8 +328,12 @@ class SendOutgoingTalktoMessagePipeline
                 'next_retry_at' => null,
                 'next_attempt_at' => null,
                 'locked_at' => now(),
-                'locked_by' => $this->senderLockName(),
+                'locked_by' => $this->controlledRecovery['claim_id'] ?? $this->senderLockName(),
             ])->save();
+
+            if ($this->controlledRecovery !== null && ! $saved) {
+                throw new RuntimeException('The controlled recovery send could not be started.');
+            }
 
             $attempt = $attemptClass::create([
                 'talkto_message_id' => $message->id,
@@ -261,14 +341,21 @@ class SendOutgoingTalktoMessagePipeline
                 'stage' => 'transport',
                 'attempt_no' => $attemptNo,
                 'status' => TalktoAttemptStatus::Sending->value,
-                'meta' => [
+                'meta' => $this->recoveryAttemptMeta([
                     'source' => $sourceService,
                     'target' => $targetService,
                     'command' => $command,
                     'business_key' => $businessKey,
                     'idempotency_key' => $idempotencyKey,
-                ],
+                ]),
             ]);
+
+            if ($this->controlledRecovery !== null
+                && (! $attempt->exists || (int) $attempt->attempt_no !== $attemptNo
+                    || $attempt->status !== TalktoAttemptStatus::Sending->value
+                    || ($attempt->meta['recovery_claim_id'] ?? null) !== $this->controlledRecovery['claim_id'])) {
+                throw new RuntimeException('The controlled recovery attempt could not be stored.');
+            }
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -284,7 +371,13 @@ class SendOutgoingTalktoMessagePipeline
                 ],
             ]);
 
-            return [$message->fresh(), $attempt];
+            $savedMessage = $message->fresh();
+            if ($this->controlledRecovery !== null
+                && (! $savedMessage instanceof TalktoMessage || ! $this->mayFinalizeSend($savedMessage, $attempt))) {
+                throw new RuntimeException('The controlled recovery send state did not match its claim.');
+            }
+
+            return [$savedMessage, $attempt];
         });
     }
 
@@ -319,7 +412,8 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $response, $received, $destinationStatus, $overallStatus, $responseExcerpt): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || $this->settleObservedCallback($message, $attempt, $response->status(), $responseExcerpt)
+                || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -367,11 +461,13 @@ class SendOutgoingTalktoMessagePipeline
                 'status' => TalktoAttemptStatus::Sent->value,
                 'http_status' => $response->status(),
                 'response_excerpt' => $responseExcerpt,
-                'meta' => array_filter([
+                'meta' => $this->recoveryAttemptMeta(array_filter([
                     'received' => $received,
                     'destination_status' => $destinationStatus,
-                ], fn (mixed $value): bool => $value !== null),
+                ], fn (mixed $value): bool => $value !== null)),
             ])->save();
+
+            $this->verifyControlledOutcome($message, $attempt, $overallStatus, TalktoAttemptStatus::Sent->value);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -412,7 +508,7 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $response, $callbackStatus, $responseExcerpt, $json): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -451,14 +547,16 @@ class SendOutgoingTalktoMessagePipeline
                 'status' => TalktoAttemptStatus::Sent->value,
                 'http_status' => $response->status(),
                 'response_excerpt' => $responseExcerpt,
-                'meta' => array_filter([
+                'meta' => $this->recoveryAttemptMeta(array_filter([
                     'result_callback_delivery' => true,
                     'accepted' => true,
                     'callback_status' => $callbackStatus,
                     'duplicate' => $json['duplicate'] ?? null,
                     'original_message_id' => $json['original_message_id'] ?? null,
-                ], fn (mixed $value): bool => $value !== null),
+                ], fn (mixed $value): bool => $value !== null)),
             ])->save();
+
+            $this->verifyControlledOutcome($message, $attempt, TalktoMessageStatus::Completed->value, TalktoAttemptStatus::Sent->value);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -502,7 +600,7 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $response, $responseExcerpt, $destinationStatus, $errorCode, $errorMessage, $retryPolicy): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -525,7 +623,7 @@ class SendOutgoingTalktoMessagePipeline
                 return;
             }
 
-            $retryPolicy->markFinalFailure($message, 'transport_status', $errorMessage, $response->status());
+            $this->markDeliveryFailure($retryPolicy, $message, $errorMessage, $response->status());
 
             $message->forceFill([
                 'last_response' => $responseExcerpt,
@@ -541,13 +639,15 @@ class SendOutgoingTalktoMessagePipeline
                 'response_excerpt' => $responseExcerpt,
                 'error_class' => 'callback_rejected',
                 'error_message' => $errorMessage,
-                'meta' => [
+                'meta' => $this->recoveryAttemptMeta([
                     'result_callback_delivery' => true,
                     'accepted' => false,
                     'callback_status' => $destinationStatus,
                     'callback_error' => $errorCode,
-                ],
+                ], true),
             ])->save();
+
+            $this->verifyControlledFailure($message, $attempt, true);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -583,7 +683,8 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $response, $status, $errorMessage, $responseExcerpt, $retryPolicy): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || $this->settleObservedCallback($message, $attempt, $status, $responseExcerpt, 'http_error')
+                || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -600,10 +701,10 @@ class SendOutgoingTalktoMessagePipeline
             }
 
             $retryableHttpStatus = $retryPolicy->isRetryableHttpStatus($status, $message);
-            $retryable = $retryableHttpStatus && $retryPolicy->canScheduleRetry($message);
+            $retryable = $this->controlledRecovery === null && $retryableHttpStatus && $retryPolicy->canScheduleRetry($message);
             $retryable
                 ? $retryPolicy->markRetryableFailure($message, 'transport_status', $errorMessage, $status)
-                : $retryPolicy->markFinalFailure($message, 'transport_status', $errorMessage, $status);
+                : $this->markDeliveryFailure($retryPolicy, $message, $errorMessage, $status);
 
             $message->forceFill([
                 'last_response' => $responseExcerpt,
@@ -619,7 +720,9 @@ class SendOutgoingTalktoMessagePipeline
                 'response_excerpt' => $responseExcerpt,
                 'error_class' => 'http_error',
                 'error_message' => $errorMessage,
-            ])->save();
+            ] + $this->indeterminateAttemptAttributes($attempt))->save();
+
+            $this->verifyControlledFailure($message, $attempt, true);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -645,7 +748,9 @@ class SendOutgoingTalktoMessagePipeline
 
     private function applyUnexpectedFailure(TalktoMessage $message, TalktoAttempt $attempt, Throwable $throwable, TalktoRetryPolicy $retryPolicy): void
     {
-        $errorMessage = $this->excerpt($throwable->getMessage());
+        $errorMessage = $this->controlledRecovery === null
+            ? $this->excerpt($throwable->getMessage())
+            : 'The controlled delivery did not produce a confirmed response.';
         $messageClass = $this->messageModelClass();
         $eventClass = $this->eventModelClass();
 
@@ -654,7 +759,8 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $throwable, $errorMessage, $retryPolicy): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || $this->settleObservedCallback($message, $attempt, null, null, $throwable::class)
+                || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -668,20 +774,22 @@ class SendOutgoingTalktoMessagePipeline
                 return;
             }
 
-            $retryable = $retryPolicy->canScheduleRetry($message);
+            $retryable = $this->controlledRecovery === null && $retryPolicy->canScheduleRetry($message);
             $retryable
                 ? $retryPolicy->markRetryableFailure($message, 'transport_status', $errorMessage)
-                : $retryPolicy->markFinalFailure($message, 'transport_status', $errorMessage);
+                : $this->markDeliveryFailure($retryPolicy, $message, $errorMessage);
 
             if (! $retryable) {
-                $this->storeDeadLetterIfEnabled($message, $errorMessage, $throwable);
+                $this->storeDeadLetterIfEnabled($message, $errorMessage, $this->controlledRecovery === null ? $throwable : null);
             }
 
             $attempt->forceFill([
                 'status' => $message->overall_status,
                 'error_class' => $throwable::class,
                 'error_message' => $errorMessage,
-            ])->save();
+            ] + $this->indeterminateAttemptAttributes($attempt))->save();
+
+            $this->verifyControlledFailure($message, $attempt, true);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -716,7 +824,7 @@ class SendOutgoingTalktoMessagePipeline
         TalktoModelConnection::transaction($message, function () use ($messageClass, $eventClass, $message, $attempt, $retryPolicy, $errorCode, $errorMessage, $meta): void {
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
-            if (! $message) {
+            if (! $message || ! $this->mayFinalizeSend($message, $attempt)) {
                 return;
             }
 
@@ -741,11 +849,13 @@ class SendOutgoingTalktoMessagePipeline
                 'status' => $message->overall_status,
                 'error_class' => $errorCode,
                 'error_message' => $errorMessage,
-                'meta' => array_merge([
+                'meta' => $this->recoveryAttemptMeta(array_merge([
                     'retryable' => false,
                     'review_required' => true,
-                ], $meta),
+                ], $meta)),
             ])->save();
+
+            $this->verifyControlledFailure($message, $attempt);
 
             $eventClass::create([
                 'talkto_message_id' => $message->id,
@@ -971,6 +1081,92 @@ class SendOutgoingTalktoMessagePipeline
             TalktoMessageStatus::Succeeded->value,
             TalktoMessageStatus::FailedFinal->value,
         ], true);
+    }
+
+    private function mayFinalizeSend(TalktoMessage $message, TalktoAttempt $attempt): bool
+    {
+        if ($this->controlledRecovery === null) {
+            return ! TalktoDispatchClaimingService::isControlledRecoveryClaim($message);
+        }
+
+        return $message->locked_by === $this->controlledRecovery['claim_id']
+            && $message->locked_at !== null
+            && $message->overall_status === TalktoMessageStatus::Sending->value
+            && $message->transport_status === TalktoMessageStatus::Sending->value
+            && (int) $message->getAttribute('attempts') === (int) $attempt->attempt_no
+            && app(TalktoCurrentServiceGuard::class)->ownsOutgoing($message)
+            && hash_equals($this->controlledRecovery['fingerprint'], TalktoRecoveryIdentity::fromMessage($message)->fingerprint);
+    }
+
+    private function settleObservedCallback(
+        TalktoMessage $message,
+        TalktoAttempt $attempt,
+        ?int $httpStatus,
+        ?string $responseExcerpt,
+        ?string $errorClass = null,
+    ): bool {
+        return $this->controlledRecovery !== null && ! $this->controlledRecovery['callback']
+            && in_array($message->overall_status, [TalktoMessageStatus::Completed->value, TalktoMessageStatus::FailedFinal->value], true)
+            && app(TalktoControlledDeliveryOutcome::class)->settleObservedCallback(
+                $message, $attempt, $this->controlledRecovery['claim_id'], $this->controlledRecovery['fingerprint'],
+                $httpStatus, $responseExcerpt, $errorClass,
+            );
+    }
+
+    private function markDeliveryFailure(TalktoRetryPolicy $policy, TalktoMessage $message, ?string $error, ?int $httpStatus = null): void
+    {
+        if ($this->controlledRecovery === null) {
+            $policy->markFinalFailure($message, 'transport_status', $error, $httpStatus);
+        } else {
+            $policy->markControlledDeliveryUncertain($message, $error, $httpStatus);
+        }
+    }
+
+    private function indeterminateAttemptAttributes(TalktoAttempt $attempt): array
+    {
+        return $this->controlledRecovery === null ? [] : ['meta' => $this->recoveryAttemptMeta($attempt->meta, true)];
+    }
+
+    private function recoveryAttemptMeta(array $meta, bool $deliveryIndeterminate = false): array
+    {
+        if ($this->controlledRecovery === null) {
+            return $meta;
+        }
+
+        return [
+            'recovery_claim_id' => $this->controlledRecovery['claim_id'],
+            'recovery_fingerprint' => $this->controlledRecovery['fingerprint'],
+        ] + ($deliveryIndeterminate ? ['recovery_delivery_indeterminate' => true] : []) + $meta;
+    }
+
+    private function verifyControlledFailure(TalktoMessage $message, TalktoAttempt $attempt, bool $retainClaim = false): void
+    {
+        $this->verifyControlledOutcome($message, $attempt, TalktoMessageStatus::FailedFinal->value, TalktoAttemptStatus::FailedFinal->value, $retainClaim);
+    }
+
+    private function verifyControlledOutcome(TalktoMessage $message, TalktoAttempt $attempt, string $messageStatus, string $attemptStatus, bool $retainClaim = false): void
+    {
+        if ($this->controlledRecovery === null) {
+            return;
+        }
+
+        $storedMessage = $message->fresh();
+        $storedAttempt = $attempt->fresh();
+        $transportStatus = $attemptStatus === TalktoAttemptStatus::Sent->value
+            ? TalktoMessageStatus::Sent->value
+            : TalktoMessageStatus::FailedFinal->value;
+        if (! $storedMessage instanceof TalktoMessage || $storedMessage->overall_status !== $messageStatus
+            || $storedMessage->transport_status !== $transportStatus
+            || (int) $storedMessage->getAttribute('attempts') !== (int) $attempt->attempt_no
+            || ($retainClaim
+                ? ($storedMessage->locked_at === null || $storedMessage->locked_by !== $this->controlledRecovery['claim_id'])
+                : ($storedMessage->locked_at !== null || $storedMessage->locked_by !== null))
+            || ! hash_equals($this->controlledRecovery['fingerprint'], TalktoRecoveryIdentity::fromMessage($storedMessage)->fingerprint)
+            || ! $storedAttempt instanceof TalktoAttempt || $storedAttempt->status !== $attemptStatus
+            || ($storedAttempt->meta['recovery_claim_id'] ?? null) !== $this->controlledRecovery['claim_id']
+            || ($retainClaim && ($storedAttempt->meta['recovery_delivery_indeterminate'] ?? false) !== true)) {
+            throw new RuntimeException('The controlled recovery send result could not be verified.');
+        }
     }
 
     /**

@@ -10,6 +10,8 @@ use Mrezdev\LaravelTalkto\Exceptions\TalktoInvalidEnvelopeFieldException;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
 use Mrezdev\LaravelTalkto\Support\TalktoModelConnection;
 use Mrezdev\LaravelTalkto\Support\TalktoModelResolver;
+use RuntimeException;
+use Throwable;
 
 /**
  * @internal Default receiver behind ResultCallbackReceiverContract.
@@ -40,6 +42,7 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
             return $this->rejected('validation_failed', null, null);
         }
 
+        $signatureRequired = (bool) config('talkto.security.require_signature', true);
         $verification = $this->verifier->verifyEnvelope($envelope, $headers);
 
         if (! ($verification['ok'] ?? false)) {
@@ -119,7 +122,8 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
 
         [$destinationStatus, $overallStatus] = $this->statusesFor($callback->status);
 
-        if ($message->destination_action_status === $destinationStatus && $message->overall_status === $overallStatus) {
+        $controlled = TalktoDispatchClaimingService::isControlledRecoveryClaim($message);
+        if (! $controlled && $message->destination_action_status === $destinationStatus && $message->overall_status === $overallStatus) {
             $this->recordEvent($message, 'result_callback_duplicate', $message->overall_status, $message->overall_status, [
                 'callback_message_id' => $callback->callbackMessageId,
                 'status' => $callback->status,
@@ -128,13 +132,13 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
             return $this->accepted('duplicate', $callback, true);
         }
 
-        if ($this->shouldIgnoreStaleCallback($message, $destinationStatus, $overallStatus)) {
+        if (! $controlled && $this->shouldIgnoreStaleCallback($message, $destinationStatus, $overallStatus)) {
             $this->recordStaleCallbackIgnored($message, $callback, $destinationStatus, $overallStatus);
 
             return $this->accepted('stale_ignored', $callback, false);
         }
 
-        $applyResult = TalktoModelConnection::transaction($message, function () use ($message, $callback, $destinationStatus, $overallStatus): array {
+        $applyResult = TalktoModelConnection::transaction($message, function () use ($message, $callback, $destinationStatus, $overallStatus, $signatureRequired): array {
             $messageClass = $this->messageModelClass();
             $message = $messageClass::query()->whereKey($message->id)->lockForUpdate()->first();
 
@@ -142,11 +146,20 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
                 return ['status' => 'applied', 'duplicate' => false];
             }
 
+            $controlled = TalktoDispatchClaimingService::isControlledRecoveryClaim($message);
+            if ($controlled && ! $this->matchesControlledCallback($message, $callback, $signatureRequired)) {
+                return ['status' => 'rejected', 'duplicate' => false, 'error' => 'callback_controlled_identity_mismatch'];
+            }
+
             if ($message->destination_action_status === $destinationStatus && $message->overall_status === $overallStatus) {
                 $this->recordEvent($message, 'result_callback_duplicate', $message->overall_status, $message->overall_status, [
                     'callback_message_id' => $callback->callbackMessageId,
                     'status' => $callback->status,
                 ]);
+
+                if ($controlled && $destinationStatus === 'succeeded') {
+                    $this->observeControlledResult($message, $callback->callbackMessageId);
+                }
 
                 return ['status' => 'duplicate', 'duplicate' => true];
             }
@@ -159,11 +172,15 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
 
             $oldStatus = $message->overall_status;
 
-            $message->forceFill($this->callbackStateAttributes(
+            $saved = $message->forceFill($this->callbackStateAttributes(
                 $destinationStatus,
                 $overallStatus,
                 $callback->resultData->errorMessage
             ))->save();
+
+            if ($controlled && ! $saved) {
+                throw new RuntimeException('The controlled callback result could not be persisted.');
+            }
 
             $this->recordEvent($message, 'result_callback_received', $oldStatus, $message->overall_status, [
                 'callback_message_id' => $callback->callbackMessageId,
@@ -179,10 +196,53 @@ class TalktoResultCallbackReceiver implements ResultCallbackReceiverContract
                 'result_meta' => $callback->resultData->meta,
             ]);
 
+            if ($controlled && in_array($destinationStatus, ['succeeded', 'failed_final'], true)) {
+                $this->observeControlledResult($message, $callback->callbackMessageId);
+            }
+
             return ['status' => 'applied', 'duplicate' => false];
         });
 
+        if (isset($applyResult['error'])) {
+            return $this->rejected($applyResult['error'], $callback->callbackMessageId, $callback->originalMessageId);
+        }
+
         return $this->accepted((string) $applyResult['status'], $callback, (bool) $applyResult['duplicate']);
+    }
+
+    private function matchesControlledCallback(TalktoMessage $message, TalktoResultCallbackData $callback, bool $signatureRequired): bool
+    {
+        return app(TalktoCurrentServiceGuard::class)->ownsOutgoing($message)
+            && $callback->source === $message->target_service
+            && $callback->target === $message->source_service
+            && $callback->command === ((string) config('talkto.callbacks.command', 'talkto.result') ?: 'talkto.result')
+            && $callback->originalCommand === $message->command
+            && $callback->originalMessageId === $message->message_id
+            && $callback->parentMessageId === $message->message_id
+            && $callback->correlationId === $message->correlation_id
+            && match ($callback->status) {
+                'succeeded' => $signatureRequired && $callback->resultData->succeeded
+                    && ! $callback->resultData->retryable && ! $callback->resultData->skipped,
+                'failed_final' => $signatureRequired && ! $callback->resultData->succeeded
+                    && ! $callback->resultData->retryable && ! $callback->resultData->skipped,
+                default => true,
+            };
+    }
+
+    private function observeControlledResult(TalktoMessage $message, string $callbackId): void
+    {
+        $connection = $message->getConnection();
+        $level = $connection->transactionLevel();
+        $pdo = $connection->getPdo();
+
+        try {
+            $connection->transaction(fn () => app(TalktoControlledDeliveryOutcome::class)->observeCallback($message, $callbackId));
+        } catch (Throwable) {
+            // Roll back settlement without discarding the authenticated result.
+            if ($connection->transactionLevel() !== $level || $connection->getPdo() !== $pdo || ! $pdo->inTransaction()) {
+                throw new RuntimeException('The controlled callback result could not be committed.');
+            }
+        }
     }
 
     private function validateEnvelope(array $envelope): ?array

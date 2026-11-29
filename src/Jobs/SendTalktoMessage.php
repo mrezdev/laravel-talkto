@@ -24,10 +24,34 @@ class SendTalktoMessage implements ShouldQueue
 
     public int $tries = 1;
 
+    /** @var array{claim_id: string, fingerprint: string, callback: bool, runtime: string}|null */
+    private ?array $controlledRecovery = null;
+
     public function __construct(public int $talktoMessageId) {}
+
+    public static function forControlledRecovery(int $id, string $claimId, string $fingerprint, bool $callback, string $runtime): self
+    {
+        $job = new self($id);
+        $job->controlledRecovery = ['claim_id' => $claimId, 'fingerprint' => $fingerprint, 'callback' => $callback, 'runtime' => $runtime];
+
+        return $job;
+    }
 
     public function handle(TalktoOutgoingEnvelopeBuilder $builder, ?TalktoRetryPolicy $retryPolicy = null): void
     {
+        if ($this->controlledRecovery !== null) {
+            $pipeline = app(SendOutgoingTalktoMessagePipeline::class);
+            $retryPolicy ??= app(TalktoRetryPolicy::class);
+
+            if ($pipeline::class === SendOutgoingTalktoMessagePipeline::class
+                && $builder::class === TalktoOutgoingEnvelopeBuilder::class
+                && $retryPolicy::class === TalktoRetryPolicy::class) {
+                $pipeline->sendControlledRecovery($this->talktoMessageId, $builder, $retryPolicy, $this->controlledRecovery);
+            }
+
+            return;
+        }
+
         $message = $this->findMessage();
         $guard = app(TalktoCurrentServiceGuard::class);
 
