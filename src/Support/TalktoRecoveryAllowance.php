@@ -5,9 +5,13 @@ namespace Mrezdev\LaravelTalkto\Support;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 
-/** @internal Evidence of a positively enrolled allowance, including its consumed state. */
+/** Evidence of a positively enrolled, durable allowance returned by the host authority. */
 final readonly class TalktoRecoveryAllowance
 {
+    /**
+     * A consumed allowance retains the request UUID in consumedBy. A reason
+     * reference identifies the host's durable, request-bound approval record.
+     */
     public function __construct(
         public string $id,
         public ?string $consumedBy = null,

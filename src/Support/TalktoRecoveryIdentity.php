@@ -5,9 +5,10 @@ namespace Mrezdev\LaravelTalkto\Support;
 use InvalidArgumentException;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
 
-/** @internal Stable binding to a specific persisted message, without exposing its payload. */
+/** Immutable identity of a persisted original, with an opaque fingerprint for host verification. */
 final readonly class TalktoRecoveryIdentity
 {
+    /** @internal Required model columns for identity calculation. */
     public const COLUMNS = [
         'id', 'created_at', 'message_id', 'direction', 'source_service', 'target_service',
         'correlation_id', 'parent_message_id', 'business_key', 'idempotency_key',
@@ -22,6 +23,10 @@ final readonly class TalktoRecoveryIdentity
         public string $fingerprint,
     ) {}
 
+    /**
+     * Derive the identity for trusted enrollment from an original read from
+     * storage. Recovery independently derives the identity from the locked row.
+     */
     public static function fromMessage(TalktoMessage $message): self
     {
         $identity = $message->getRawOriginal();

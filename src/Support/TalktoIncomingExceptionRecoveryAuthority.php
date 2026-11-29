@@ -2,9 +2,7 @@
 
 namespace Mrezdev\LaravelTalkto\Support;
 
-/**
- * @internal Optional attestation for a historical incoming exception.
- */
+/** Optional authority extension for controlled recovery after a historical incoming exception. */
 interface TalktoIncomingExceptionRecoveryAuthority extends TalktoIncomingRecoveryAuthority
 {
     /**

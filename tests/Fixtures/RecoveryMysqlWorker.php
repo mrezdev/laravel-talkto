@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Mrezdev\LaravelTalkto\Contracts\ResultCallbackReceiverContract;
+use Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract;
 use Mrezdev\LaravelTalkto\Jobs\ProcessIncomingTalktoMessage;
 use Mrezdev\LaravelTalkto\Jobs\SendTalktoMessage;
 use Mrezdev\LaravelTalkto\LaravelTalktoServiceProvider;
@@ -193,14 +194,7 @@ try {
     $operation = $options['operation'];
     $messageId = $options['message_id'];
     $summary = match ($operation) {
-        'recover' => app(TalktoMessageRecoveryService::class)->recover(new TalktoRecoveryRequest(
-            $messageId,
-            $incoming ? 'incoming' : 'outgoing',
-            'recovery-operator',
-            'service',
-            $incoming ? 'handler_safety_verified' : 'peer_idempotency_verified',
-            $options['request_id'],
-        )),
+        'recover', 'recover-public' => recoverMysqlMessage($messageId, $incoming, $options['request_id'], $operation === 'recover-public'),
         'ordinary' => ordinaryMysqlRecoveryAttempts($messageId),
         'duplicate-incoming' => duplicateMysqlIncomingRecovery($messageId, $options['claim_id']),
         'success-callback' => deliverMysqlRecoveryCallback($messageId, TalktoIncomingCommandResult::succeeded(['handled' => true])),
@@ -217,6 +211,22 @@ try {
     TalktoDispatchTestHooks::reset();
     Carbon::setTestNow();
     DB::purge('recovery_mysql');
+}
+
+function recoverMysqlMessage(string $messageId, bool $incoming, string $requestId, bool $public): array
+{
+    $request = new TalktoRecoveryRequest(
+        $messageId,
+        $incoming ? 'incoming' : 'outgoing',
+        'recovery-operator',
+        'service',
+        $incoming ? 'handler_safety_verified' : 'peer_idempotency_verified',
+        $requestId,
+    );
+
+    return $public
+        ? app(TalktoRecoveryContract::class)->recover($request)->toArray()
+        : app(TalktoMessageRecoveryService::class)->recover($request);
 }
 
 function ordinaryMysqlRecoveryAttempts(string $messageId): array

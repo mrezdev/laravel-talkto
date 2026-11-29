@@ -10,6 +10,7 @@ use Illuminate\Support\ServiceProvider;
 use Mrezdev\LaravelTalkto\Console\Commands\MakeTalktoIncomingCommand;
 use Mrezdev\LaravelTalkto\Console\Commands\MakeTalktoIntegrationCommand;
 use Mrezdev\LaravelTalkto\Console\Commands\MakeTalktoOutgoingCommand;
+use Mrezdev\LaravelTalkto\Console\Commands\RecoverTalktoMessageCommand;
 use Mrezdev\LaravelTalkto\Console\Commands\RepairTalktoPayloadHashCommand;
 use Mrezdev\LaravelTalkto\Console\Commands\ReportTalktoMessagesCommand;
 use Mrezdev\LaravelTalkto\Console\Commands\ReprocessTalktoDeadLettersCommand;
@@ -27,6 +28,7 @@ use Mrezdev\LaravelTalkto\Contracts\ResultCallbackSenderContract;
 use Mrezdev\LaravelTalkto\Contracts\TalktoHttpClient;
 use Mrezdev\LaravelTalkto\Contracts\TalktoIncomingHandlerRegistryContract;
 use Mrezdev\LaravelTalkto\Contracts\TalktoOutgoingTargetRegistryContract;
+use Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract;
 use Mrezdev\LaravelTalkto\Pipelines\ProcessIncomingTalktoMessagePipeline;
 use Mrezdev\LaravelTalkto\Pipelines\ReceiveIncomingTalktoMessagePipeline;
 use Mrezdev\LaravelTalkto\Pipelines\SendOutgoingTalktoMessagePipeline;
@@ -49,6 +51,7 @@ use Mrezdev\LaravelTalkto\Services\TalktoIncomingHandlerRegistry;
 use Mrezdev\LaravelTalkto\Services\TalktoMetricsCollector;
 use Mrezdev\LaravelTalkto\Services\TalktoOutgoingTargetRegistry;
 use Mrezdev\LaravelTalkto\Services\TalktoPruningService;
+use Mrezdev\LaravelTalkto\Services\TalktoRecovery;
 use Mrezdev\LaravelTalkto\Services\TalktoResultCallbackMessageFactory;
 use Mrezdev\LaravelTalkto\Services\TalktoResultCallbackReceiver;
 use Mrezdev\LaravelTalkto\Services\TalktoResultCallbackSender;
@@ -73,6 +76,7 @@ class LaravelTalktoServiceProvider extends ServiceProvider
         $this->app->singleton(TalktoSecurityRedactor::class);
         $this->app->bind(TalktoSecurityAuditor::class);
         $this->app->bind(TalktoPruningService::class);
+        $this->app->bind(TalktoRecoveryContract::class, TalktoRecovery::class);
         $this->app->bind(TalktoStaleMessageRecoveryService::class);
         $this->app->bind(TalktoDeadLetterQueue::class);
         $this->app->bind(TalktoMetricsCollector::class);
@@ -111,6 +115,7 @@ class LaravelTalktoServiceProvider extends ServiceProvider
                 MakeTalktoOutgoingCommand::class,
                 RepairTalktoPayloadHashCommand::class,
                 RetryFailedTalktoMessagesCommand::class,
+                RecoverTalktoMessageCommand::class,
                 ReprocessTalktoDeadLettersCommand::class,
                 ReportTalktoMessagesCommand::class,
                 TraceTalktoMessageCommand::class,

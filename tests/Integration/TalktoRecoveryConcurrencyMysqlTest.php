@@ -397,15 +397,21 @@ test('mysql recovery claims serialize allowance consumption and preserve newer s
 
         $owner = $start('incoming-owner', $message, [
             'direction' => 'incoming',
+            'operation' => 'recover-public',
             'pause_after_lock' => true,
             'pause_before_dispatch' => true,
         ]);
         recoveryMysqlAwait($directory, 'incoming-owner', 'locked', $owner);
-        $contender = $start('incoming-contender', $message, ['direction' => 'incoming']);
+        $contender = $start('incoming-contender', $message, ['direction' => 'incoming', 'operation' => 'recover-public']);
         $waitForContender('incoming-owner', $owner, 'incoming-contender', $contender);
         $dispatch = recoveryMysqlAwait($directory, 'incoming-owner', 'before-dispatch', $owner);
         $repeated = recoveryMysqlFinish($directory, 'incoming-contender', $contender);
-        expect($repeated['summary']['reason'])->toBe('recovery_allowance_consumed')
+        expect($repeated['summary'])->toMatchArray([
+            'operation' => 'recover',
+            'status' => 'denied',
+            'reason' => 'recovery_allowance_consumed',
+            'allowance_consumed' => true,
+        ])
             ->and($repeated['handler_calls'])->toBe(0)
             ->and($dispatch['transaction_level'])->toBe(0);
 
@@ -439,6 +445,7 @@ test('mysql recovery claims serialize allowance consumption and preserve newer s
         $miss = recoveryMysqlFinish($directory, 'incoming-owner', $owner);
         expect($winner['handler_calls'])->toBe(1)
             ->and($miss['handler_calls'])->toBe(0)
+            ->and($miss['summary'])->toMatchArray(['operation' => 'recover', 'allowance_consumed' => true])
             ->and($message->fresh()->overall_status)->toBe('succeeded')
             ->and($message->fresh()->locked_by)->toBeNull()
             ->and($message->fresh()->retry_count)->toBe(0)

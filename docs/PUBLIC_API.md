@@ -158,6 +158,7 @@ The supported command names and public options are:
 - `talkto:doctor {--json}`
 - `talkto:prune {--type=} {--older-than=} {--dry-run} {--limit=}`
 - `talkto:recover-stale {--dry-run} {--direction=} {--older-than=} {--limit=}`
+- `talkto:recover-message {message_id} {--direction=} {--operator=} {--reason=} {--request-id=} {--dry-run} {--execute} {--json}`
 
 Command output formatting may gain new fields or clearer wording. Scripts should
 prefer `--json` where available.
@@ -185,6 +186,7 @@ the detailed security posture command.
 - `Mrezdev\LaravelTalkto\Contracts\TalktoOutgoingTargetRegistryContract`
 - `Mrezdev\LaravelTalkto\Contracts\ResultCallbackSenderContract`
 - `Mrezdev\LaravelTalkto\Contracts\ResultCallbackReceiverContract`
+- `Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract`
 
 `IncomingCommandResultContract` exposes `isSucceeded()`, `isRetryable()`,
 `isSkipped()`, `errorClass()`, `errorMessage()`, `result()`, and `meta()`.
@@ -206,9 +208,13 @@ and CA bundle settings should implement `TalktoHttpClientWithOptions`.
 - `Mrezdev\LaravelTalkto\Data\TalktoHttpResponse`
 - `Mrezdev\LaravelTalkto\Data\TalktoIncomingCommandResultData`
 - `Mrezdev\LaravelTalkto\Data\TalktoResultCallbackData`
+- `Mrezdev\LaravelTalkto\Data\TalktoRecoveryResultData`
 - `Mrezdev\LaravelTalkto\Services\TalktoIncomingCommandResult`
 - `Mrezdev\LaravelTalkto\Support\TalktoMetricsSnapshot`
 - `Mrezdev\LaravelTalkto\Support\TalktoRetryDecision`
+- `Mrezdev\LaravelTalkto\Support\TalktoRecoveryRequest`
+- `Mrezdev\LaravelTalkto\Support\TalktoRecoveryIdentity`
+- `Mrezdev\LaravelTalkto\Support\TalktoRecoveryAllowance`
 - `Mrezdev\LaravelTalkto\Support\TalktoSecurityAuditSnapshot`
 - `Mrezdev\LaravelTalkto\Support\TalktoSecurityFinding`
 - `Mrezdev\LaravelTalkto\Support\TalktoTraceSnapshot`
@@ -234,6 +240,7 @@ added over time.
 - `Mrezdev\LaravelTalkto\Services\TalktoSigner`
 - `Mrezdev\LaravelTalkto\Services\TalktoRetryPolicy`
 - `Mrezdev\LaravelTalkto\Services\TalktoDeadLetterQueue`
+- `Mrezdev\LaravelTalkto\Services\TalktoRecovery`, the default recovery contract implementation
 
 `TalktoPayloadHasher` and `TalktoSigner` are advanced security utilities for
 diagnostics and custom tests. Normal applications should let the package build,
@@ -241,6 +248,99 @@ hash, sign, and verify envelopes through documented send/receive flows.
 
 `TalktoDeadLetterQueue` exposes DLQ lifecycle helpers such as
 `markReprocessedForMessage()`, `markFailedReprocess()`, and `markIgnored()`.
+
+## Controlled message recovery
+
+Inject `Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract`. Its
+`inspect(TalktoRecoveryRequest $request): TalktoRecoveryResultData` method reads
+eligibility. Its `recover(TalktoRecoveryRequest $request): TalktoRecoveryResultData`
+method revalidates and requests one controlled execution of the original message.
+
+```php
+use Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract;
+use Mrezdev\LaravelTalkto\Support\TalktoRecoveryRequest;
+
+// In a service with TalktoRecoveryContract $recovery injected.
+$request = new TalktoRecoveryRequest(
+    messageId: $originalMessageId,
+    direction: 'incoming',
+    operatorId: $authenticatedOperatorReference,
+    operatorType: 'user',
+    reason: 'handler_safety_verified',
+    requestId: $existingApprovalUuid,
+);
+
+$inspection = $recovery->inspect($request);
+```
+
+The request constructor throws `InvalidArgumentException` for invalid input.
+It normalizes UUID case and preserves the reason. Constructing a request and
+receiving an eligible inspection neither authorize nor reserve execution.
+Call `recover($request)` only in the application's authorized recovery workflow.
+
+Recovery requires an explicitly bound host `Support\TalktoRecoveryAuthority`.
+It authenticates the actual principal, authorizes the exact request and
+message, verifies delivery safety and prior-worker safety independently,
+and manages a durable one-time allowance on the same transactional connection
+as the message. Keep consumed allowances independently of package pruning.
+`TalktoIncomingRecoveryAuthority` adds the separate handler safety decision.
+`TalktoIncomingExceptionRecoveryAuthority` also requires independent evidence
+that the exact historical attempt entered and threw inside the handler.
+For trusted enrollment, `TalktoRecoveryIdentity::fromMessage()` derives an
+opaque identity from the original persisted model. The engine derives its own
+identity for authorization. `TalktoRecoveryAllowance` carries the opaque
+allowance ID, its consuming request UUID, and any durable reason reference.
+An arbitrary reason requires an existing, retrievable reference bound to the
+approval. A host without suitable existing storage must leave execution unavailable.
+
+The supported lanes are original outgoing transport or callback delivery and
+eligible incoming handler recovery on the owning destination with its existing
+reliable runtime. Execution is synchronous. Legacy incoming execution,
+asynchronous recovery, and recovery with missing or uncertain evidence are
+unsupported. The eligibility evaluator, dispatch claiming service, pipelines,
+and underlying `TalktoMessageRecoveryService` remain internal.
+
+Use `TalktoRecoveryResultData::toArray()` for the structured result.
+`operation` is `inspect` or `recover`. `status` is `eligible`, `denied`,
+`completed`, `failed`, `dispatch_failed`, or `investigation_required`.
+`reason`, `category`, and `action` are machine-readable codes when available.
+`eligible` describes an inspection or definite denial. `allowance_consumed`
+reports known consumption. `snapshot` contains pre-execution direction and
+message statuses. It does not reflect later execution.
+`transport_outcome`, `destination_outcome`, `destination_status`, `http_status`,
+and `transport_response_received` describe available execution evidence.
+A null value means evidence is unavailable or does not apply.
+`isEligible()` identifies an eligible inspection, `isDenied()` a
+denial, `isCompleted()` a completed controlled action, and
+`requiresInvestigation()` an outcome requiring review. A completed transport
+does not establish destination business success. Handler completion does not
+establish delivery of its result to the source, and a skipped handler is a
+separate outcome.
+
+```bash
+php artisan talkto:recover-message ORIGINAL_ID --direction=incoming --operator=ops-42 --reason=handler_safety_verified --request-id=EXISTING_APPROVAL_UUID
+```
+
+The command inspects by default. `--dry-run` explicitly inspects and
+`--execute` explicitly asks for execution. The two switches are mutually
+exclusive. The CLI itself does not authenticate an operator from
+`--operator`. The host must validate a trusted CLI principal independently.
+Use `--json` for the structured recovery result. An input error has
+`operation`, `status=invalid_input`, `reason`, and `message`. The command
+emits one JSON document. Host code
+that independently writes to the console can affect the surrounding output.
+Command arguments can appear in shell history and process listings, so prefer
+approved non-sensitive reason codes and keep detailed reasons in the host's
+protected approval record.
+The approved codes are `peer_delivery_reconciled`, `peer_idempotency_verified`,
+`callback_delivery_reconciled`, and `handler_safety_verified`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Eligible inspection or completed controlled action. This can include transport only or a skipped handler. |
+| `1` | Denied, known handler failure, or confirmed dispatch failure. |
+| `2` | Invalid input or conflicting execution options. |
+| `3` | Investigation required or execution outcome unknown. Investigate before considering further action. |
 
 ## Application testing facade
 
@@ -270,6 +370,11 @@ See [testing examples and scope details](testing.md#testing-application-integrat
 - Implement `SourceActionContract` for transactional outgoing source work.
 - Implement `ResultCallbackSenderContract` or `ResultCallbackReceiverContract`
   when a host needs custom callback behavior.
+- Bind `Mrezdev\LaravelTalkto\Support\TalktoRecoveryAuthority` for controlled
+  recovery. Use `Mrezdev\LaravelTalkto\Support\TalktoIncomingRecoveryAuthority`
+  for incoming handlers and
+  `Mrezdev\LaravelTalkto\Support\TalktoIncomingExceptionRecoveryAuthority`
+  for historical handler exceptions.
 - Configure custom model classes through `talkto.models.*`; custom classes should
   extend the package base models:
   - `Mrezdev\LaravelTalkto\Models\TalktoMessage`

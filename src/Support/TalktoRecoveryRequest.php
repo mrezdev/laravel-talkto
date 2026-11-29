@@ -6,7 +6,7 @@ use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Mrezdev\LaravelTalkto\Enums\TalktoMessageDirection;
 
-/** @internal The host authority must verify the claimed operator. */
+/** A request for a single controlled recovery with an existing authorization UUID. */
 final readonly class TalktoRecoveryRequest
 {
     public string $requestId;
@@ -43,6 +43,7 @@ final readonly class TalktoRecoveryRequest
         $this->requestId = strtolower($requestId);
     }
 
+    /** @internal Resolves the package's recognized audit reason codes. */
     public function auditReasonCode(): ?string
     {
         return match ($this->reason) {
