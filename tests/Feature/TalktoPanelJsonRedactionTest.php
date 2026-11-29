@@ -1,8 +1,11 @@
 <?php
 
+use Illuminate\Auth\GenericUser;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\View;
 use Mrezdev\LaravelTalkto\Models\TalktoDeadLetter;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
+use Mrezdev\LaravelTalkto\Support\Panel\TalktoPanelRecoveryAccess;
 
 beforeEach(function (): void {
     $this->bootPanelJsonRedactionApp = function (array $env = []): void {
@@ -145,6 +148,51 @@ test('trace json hides payload by default and shows redacted payload only when a
         ->and($visible->getContent())->not->toContain('access-token-value');
 });
 
+test('viewing message and trace json does not disclose private recovery audit metadata', function (): void {
+    ($this->bootPanelJsonRedactionApp)();
+    $this->withMiddleware();
+
+    config(['talkto.panel.authorization.enabled' => true, 'talkto.panel.actions.recovery_enabled' => true]);
+    Gate::define('viewTalktoPanel', fn (GenericUser $actor): bool => $actor->getAuthIdentifier() === 'panel-auditor');
+    $this->actingAs(new GenericUser(['id' => 'panel-auditor']));
+
+    $message = panelJsonMessage('json-recovery-audit', 'outgoing', 'failed_final');
+    $event = [
+        'message_id' => $message->message_id,
+        'service_name' => 'panel-test',
+    ];
+    $message->events()->create($event + [
+        'event_type' => 'ordinary_event',
+        'meta' => ['visible' => 'ordinary-event-evidence'],
+    ]);
+    $message->events()->create($event + [
+        'event_type' => 'message_recovery_authorized',
+        'meta' => [
+            'request_id' => 'private-approval-identifier',
+            'operator_id' => 'private-recovery-operator',
+            'reason_reference' => 'private-reason-reference',
+            'recovery_fingerprint' => 'private-identity-fingerprint',
+        ],
+    ]);
+    $attempt = ['message_id' => $message->message_id, 'stage' => 'transport', 'status' => 'failed_final'];
+    $message->attempts()->create($attempt + ['attempt_no' => 1, 'meta' => ['visible' => 'ordinary-attempt-evidence']]);
+    $message->attempts()->create($attempt + ['attempt_no' => 2, 'meta' => [
+        'recovery_claim_id' => 'private-attempt-claim',
+        'recovery_fingerprint' => 'private-attempt-fingerprint',
+    ]]);
+
+    $this->getJson('/talkto/messages/'.$message->message_id.'/recovery?direction=outgoing')->assertForbidden();
+
+    foreach (['', '/trace'] as $suffix) {
+        $response = $this->getJson('/talkto/messages/'.$message->message_id.$suffix)->assertOk();
+        expect(collect($response->json('events'))->keyBy('event_type')->get('message_recovery_authorized')['meta'])->toBe([])
+            ->and(collect($response->json('events'))->keyBy('event_type')->get('ordinary_event')['meta'])->toBe(['visible' => 'ordinary-event-evidence'])
+            ->and(collect($response->json('attempts'))->keyBy('attempt_no')->get(2)['meta'])->toBe([])
+            ->and(collect($response->json('attempts'))->keyBy('attempt_no')->get(1)['meta'])->toBe(['visible' => 'ordinary-attempt-evidence'])
+            ->and($response->getContent())->not->toContain('private-');
+    }
+});
+
 test('connections json redacts health url query values and never exposes configured secrets', function (): void {
     ($this->bootPanelJsonRedactionApp)();
 
@@ -156,6 +204,15 @@ test('connections json redacts health url query values and never exposes configu
         ->and($response->getContent())->not->toContain('health-signature')
         ->and($response->getContent())->not->toContain('outgoing-secret-value')
         ->and($response->getContent())->not->toContain('incoming-secret-value');
+});
+
+test('recovery accepts exact numeric ids but no ambiguous path segments', function (): void {
+    foreach (['.', '..', 'id/path', 'id\\path', 'id?key=value', 'id#anchor', 'id%2Fpath'] as $ambiguous) {
+        expect(TalktoPanelRecoveryAccess::supportsMessageId($ambiguous))->toBeFalse();
+    }
+
+    expect(TalktoPanelRecoveryAccess::supportsMessageId('123'))->toBeTrue()
+        ->and(TalktoPanelRecoveryAccess::supportsMessageId('order:abc-42'))->toBeTrue();
 });
 
 function panelJsonUseEnv(array $values = []): void

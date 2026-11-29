@@ -7,6 +7,12 @@
     $routePrefix = config('talkto.panel.route.name', 'talkto.panel.');
     $showPayload = (bool) config('talkto.panel.messages.show_payload', false);
     $showResponse = (bool) config('talkto.panel.messages.show_response', false);
+    $recoveryRoute = $routePrefix.'messages.recovery.show';
+    $showRecovery = config('talkto.panel.actions.recovery_enabled', false) === true
+        && $message->overall_status === 'failed_final'
+        && \Illuminate\Support\Facades\Route::has($recoveryRoute)
+        && app(\Mrezdev\LaravelTalkto\Services\TalktoCurrentServiceGuard::class)->owns($message)
+        && app(\Mrezdev\LaravelTalkto\Support\Panel\TalktoPanelRecoveryAccess::class)->canRecover(request(), $message->message_id, $message->direction);
 @endphp
 
 <div class="space-y-8">
@@ -29,6 +35,9 @@
                     @csrf
                     <button type="submit" class="rounded-md bg-slate-950 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer">{{ __('talkto::panel.common.retry_now') }}</button>
                 </form>
+            @endif
+            @if ($showRecovery)
+                <a class="inline-flex items-center rounded-md border border-amber-400 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-950 shadow-sm hover:bg-amber-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700" href="{{ route($recoveryRoute, ['message' => $message->message_id, 'direction' => $message->direction]) }}">{{ __('talkto::panel.recovery.action_link') }}</a>
             @endif
             <a class="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50" href="{{ route($routePrefix.'messages.trace', ['message' => $message->message_id]) }}">{{ __('talkto::panel.common.view_trace') }}</a>
             @if (($callback_status['applicable'] ?? false) === true)
@@ -190,6 +199,6 @@
         </section>
     @endif
 
-    <p class="text-sm text-slate-500">{{ __('talkto::panel.messages.safe_actions_note') }}</p>
+    <p class="text-sm text-slate-500">{{ __($showRecovery ? 'talkto::panel.recovery.action_note' : 'talkto::panel.messages.safe_actions_note') }}</p>
 </div>
 @endsection

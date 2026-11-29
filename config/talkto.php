@@ -330,6 +330,8 @@ return [
             'retry_enabled' => env('TALKTO_PANEL_RETRY_ENABLED', true),
             'dead_letter_reprocess_enabled' => env('TALKTO_PANEL_DLQ_REPROCESS_ENABLED', true),
             'active_health_checks_enabled' => env('TALKTO_PANEL_ACTIVE_HEALTH_CHECKS_ENABLED', false),
+            'recovery_enabled' => env('TALKTO_PANEL_RECOVERY_ENABLED', false),
+            'recovery_gate' => env('TALKTO_PANEL_RECOVERY_GATE', 'recoverTalktoMessage'),
         ],
     ],
 

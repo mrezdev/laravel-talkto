@@ -89,6 +89,10 @@ class TalktoPanelJsonPresenter
     {
         $data = $this->arrayable($attempt);
 
+        if (is_array($data['meta'] ?? null) && array_key_exists('recovery_claim_id', $data['meta'])) {
+            $data['meta'] = [];
+        }
+
         return $this->redactArray($data);
     }
 
@@ -101,7 +105,10 @@ class TalktoPanelJsonPresenter
     {
         $data = $this->arrayable($event);
 
-        if (isset($data['meta']) && is_array($data['meta'])) {
+        if (is_string($data['event_type'] ?? null) && str_starts_with($data['event_type'], 'message_recovery_')) {
+            // Request and actor audit evidence is only available through authorized recovery history.
+            $data['meta'] = [];
+        } elseif (isset($data['meta']) && is_array($data['meta'])) {
             $data['meta'] = $this->redactArray($data['meta']);
         }
 
@@ -156,7 +163,7 @@ class TalktoPanelJsonPresenter
 
         if (isset($data['attempts']) && is_array($data['attempts'])) {
             $data['attempts'] = array_map(
-                fn (mixed $attempt): mixed => is_array($attempt) ? $this->redactArray($attempt) : $attempt,
+                fn (mixed $attempt): mixed => is_array($attempt) ? $this->attempt($attempt) : $attempt,
                 $data['attempts']
             );
         }

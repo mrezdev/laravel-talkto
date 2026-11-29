@@ -176,6 +176,75 @@ The dead-letter reprocess action:
 
 It will not reprocess a terminal successful original message, an already `reprocessing` dead letter, or an original message that is already carrying an active dispatch claim.
 
+## Controlled Message Recovery
+
+Controlled recovery is a separate, opt-in action on a message detail page.
+Enable the panel and set:
+
+```dotenv
+TALKTO_PANEL_RECOVERY_ENABLED=true
+TALKTO_PANEL_RECOVERY_GATE=recoverTalktoMessage
+```
+
+If you maintain a previously published configuration, add the corresponding
+`panel.actions.recovery_enabled` and `panel.actions.recovery_gate` settings to
+that configuration. Missing recovery settings leave the feature disabled.
+
+Register a dedicated gate in your application. This example delegates to an
+application service that uses your permission store to check the operator,
+current service, exact public message ID, and direction:
+
+```php
+use App\Models\User;
+use App\Security\MessageRecoveryPermissions;
+use Illuminate\Support\Facades\Gate;
+
+Gate::define('recoverTalktoMessage', function (User $operator, string $messageId, string $direction): bool {
+    return app(MessageRecoveryPermissions::class)->allows(
+        $operator,
+        config('talkto.service'),
+        $messageId,
+        $direction,
+    );
+});
+```
+
+An authenticated operator needs this gate in addition to panel access. The
+panel uses the current guard and the principal's stable opaque authentication
+identifier. The identifier must match the one expected by the host
+`TalktoRecoveryAuthority`. The recovery routes require an active web session
+and a CSRF token, including for JSON requests.
+
+Bind a trusted authority using existing transactional storage on the message's
+connection. It must independently authenticate the actor, authorize the exact
+request, enforce a durable one-time allowance, verify business or delivery
+safety, and establish that prior workers are stopped or fenced. A historical
+handler exception also needs independently witnessed evidence for that exact
+attempt. The panel does not generate approvals. See the
+[public recovery contracts](PUBLIC_API.md#controlled-message-recovery).
+
+On an eligible candidate's detail page, select **Recover message** and enter
+the existing approval UUID and its exact reason. **Inspect recovery** is
+read-only and reserves no allowance. Eligible inspection offers a separate
+confirmation valid for five minutes in that session. Execution then rechecks
+the gate and the engine's authorization and safety decisions. Recovery runs
+synchronously. The transport result, handler result, and confirmed
+destination result are shown separately.
+
+An investigation result means execution may already have occurred. Review
+authoritative evidence before taking further action, including after a lost
+browser response. The authorized screen can show up to 20 retained recovery
+events for that request and operator. History may be incomplete after pruning.
+The durable allowance remains authoritative.
+
+Supported lanes are original outgoing transport, outgoing result callback
+delivery, and terminal incoming failures in the supported reliable runtime.
+Unsafe legacy incoming execution, unsupported adapters, and asynchronous
+recovery remain unavailable. Public IDs with path separators or other
+reserved URL path characters should use the public PHP API or CLI.
+Existing published detail views remain in use and may need the recovery link
+added manually. This optional action adds no schema requirements.
+
 ## Connection Health
 
 Connection health has two layers:
