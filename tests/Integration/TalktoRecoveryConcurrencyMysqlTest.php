@@ -121,7 +121,7 @@ test('mysql recovery claims serialize allowance consumption and preserve newer s
             $attempt = recoveryMysqlAwait($directory, $second, 'lock-attempt', $contender);
 
             expect($attempt['connection_id'])->not->toBe($locked['connection_id']);
-            recoveryMysqlObserveLockWait($admin, $attempt['connection_id'], $locked['connection_id'], $contender);
+            recoveryMysqlObserveLockWait($admin, $attempt['connection_id'], $locked['connection_id'], $contender, $second);
             touch($directory.'/'.$first.'.release-lock');
         };
         $eventCount = fn (TalktoMessage $message, string $type): int => TalktoEvent::query()
@@ -259,12 +259,12 @@ test('mysql recovery claims serialize allowance consumption and preserve newer s
             ]);
             $held = recoveryMysqlAwait($directory, $scenario.'-receiver', 'locked', $receiver);
             touch($directory.'/'.$scenario.'-sender.release-transport');
-            $waiting = recoveryMysqlAwait($directory, $scenario.'-sender', 'settlement-lock-attempt', $sender);
-            recoveryMysqlObserveLockWait($admin, $waiting['connection_id'], $held['connection_id'], $sender);
+            $settling = recoveryMysqlAwait($directory, $scenario.'-sender', 'settlement-lock-attempt', $sender);
+            recoveryMysqlObserveLockWait($admin, $settling['connection_id'], $held['connection_id'], $sender, $scenario.'-sender');
 
             $ordinary = $start($scenario.'-ordinary', $message, ['operation' => 'ordinary', 'advance_minutes' => 60]);
             $waiting = recoveryMysqlAwait($directory, $scenario.'-ordinary', 'lock-attempt', $ordinary);
-            recoveryMysqlObserveLockWait($admin, $waiting['connection_id'], $held['connection_id'], $ordinary);
+            recoveryMysqlObserveLockWait($admin, $waiting['connection_id'], $held['connection_id'], $ordinary, $scenario.'-ordinary', $settling['connection_id']);
             touch($directory.'/'.$scenario.'-receiver.release-lock');
 
             $reported = recoveryMysqlFinish($directory, $scenario.'-receiver', $receiver)['summary'];
@@ -425,7 +425,7 @@ test('mysql recovery claims serialize allowance consumption and preserve newer s
         $holding = recoveryMysqlAwait($directory, 'incoming-duplicate', 'locked', $duplicate);
         touch($directory.'/incoming-owner.release-dispatch');
         $waiting = recoveryMysqlAwait($directory, 'incoming-owner', 'job-lock-attempt', $owner);
-        recoveryMysqlObserveLockWait($admin, $waiting['connection_id'], $holding['connection_id'], $owner);
+        recoveryMysqlObserveLockWait($admin, $waiting['connection_id'], $holding['connection_id'], $owner, 'incoming-owner');
         touch($directory.'/incoming-duplicate.release-lock');
 
         $handling = recoveryMysqlAwait($directory, 'incoming-duplicate', 'handler-entered', $duplicate);
@@ -504,35 +504,77 @@ function recoveryMysqlAwait(string $directory, string $worker, string $marker, P
     return json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
 }
 
-function recoveryMysqlObserveLockWait(PDO $admin, int $waiting, int $blocking, Process $contender): void
-{
-    $statement = $admin->prepare(
-        'SELECT r.trx_mysql_thread_id FROM performance_schema.data_lock_waits w '
-        .'JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID '
-        .'JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID '
-        .'WHERE r.trx_mysql_thread_id = ? AND b.trx_mysql_thread_id = ?'
-    );
+function recoveryMysqlObserveLockWait(
+    PDO $admin,
+    int $waiting,
+    int $blocking,
+    Process $contender,
+    string $worker,
+    ?int $queuedAhead = null,
+): void {
+    $statement = $admin->prepare(<<<'SQL'
+        SELECT requester.PROCESSLIST_ID AS waiting_connection_id,
+            blocker.PROCESSLIST_ID AS blocking_connection_id,
+            waits.REQUESTING_ENGINE_LOCK_ID AS requested_lock_id,
+            waits.BLOCKING_ENGINE_LOCK_ID AS blocking_lock_id
+        FROM performance_schema.data_lock_waits AS waits
+        JOIN performance_schema.threads AS requester ON requester.THREAD_ID = waits.REQUESTING_THREAD_ID
+        JOIN performance_schema.threads AS blocker ON blocker.THREAD_ID = waits.BLOCKING_THREAD_ID
+        WHERE waits.ENGINE = 'INNODB' AND requester.PROCESSLIST_ID IN (?, ?)
+        SQL);
     $deadline = microtime(true) + 8;
 
     do {
-        $statement->execute([$waiting, $blocking]);
+        $statement->execute([$waiting, $queuedAhead ?? $waiting]);
+        $waits = $statement->fetchAll(PDO::FETCH_ASSOC);
+        $statement->closeCursor();
 
-        if ($statement->fetchColumn() !== false) {
-            $statement->closeCursor();
-
+        if (recoveryMysqlMatchesLockWait($waits, $waiting, $blocking, $queuedAhead)) {
             return;
         }
 
-        $statement->closeCursor();
-
         if (! $contender->isRunning()) {
-            throw new RuntimeException('Recovery contender stopped before a lock wait was observed: '.$contender->getErrorOutput());
+            throw new RuntimeException("Recovery worker {$worker} stopped before the lock wait was observed: ".$contender->getErrorOutput());
         }
 
         usleep(20000);
     } while (microtime(true) < $deadline);
 
-    throw new RuntimeException('The recovery contender did not wait for the message row in MySQL.');
+    throw new RuntimeException("Expected InnoDB lock wait was not observed for {$worker}: ".json_encode([
+        'waiting_connection_id' => $waiting,
+        'blocking_connection_id' => $blocking,
+        'queued_ahead_connection_id' => $queuedAhead,
+        'observed_waits' => $waits,
+    ], JSON_THROW_ON_ERROR));
+}
+
+function recoveryMysqlMatchesLockWait(array $waits, int $waiting, int $blocking, ?int $queuedAhead): bool
+{
+    $queuedRequests = [];
+    foreach ($waits as $wait) {
+        if ((int) $wait['blocking_connection_id'] !== $blocking) {
+            continue;
+        }
+
+        $requester = (int) $wait['waiting_connection_id'];
+        if ($requester === $waiting) {
+            return true;
+        }
+        if ($requester === $queuedAhead) {
+            $queuedRequests[$wait['requested_lock_id']] = true;
+        }
+    }
+
+    // The sender can block the ordinary worker with its still-pending lock request for the same record.
+    foreach ($waits as $wait) {
+        if ((int) $wait['waiting_connection_id'] === $waiting
+            && (int) $wait['blocking_connection_id'] === $queuedAhead
+            && isset($queuedRequests[$wait['blocking_lock_id']])) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 function recoveryMysqlFinish(string $directory, string $worker, Process $process): array
