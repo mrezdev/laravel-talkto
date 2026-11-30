@@ -46,3 +46,14 @@ Track message status, attempt count, last error, payload hash mismatch events, i
 ## Before Enabling Real Traffic
 
 Run a local end-to-end exchange, a staging exchange with test secrets, and a rollback drill. Confirm the host can pause sends, pause receives, retry failed jobs, and inspect message history without exposing secrets.
+
+## Controlled Recovery Readiness
+
+- Confirm ordinary sends, receives, callbacks, and queue workers work after the upgrade.
+- Verify the host authority authenticates operators, authorizes the exact approved request, and consumes a durable allowance on the message connection. Test that inspection leaves the allowance available.
+- Rehearse separate evidence checks for business or delivery safety and for prior-worker ownership. For historical exceptions, verify the exact-attempt witness.
+- Confirm a native synchronous connection, compatible ownership behavior across workers and publishers, and existing reliable callbacks and durable dispatch when recovering incoming handlers. Leave ordinary queue routing in place.
+- Use an isolated eligible terminal message to test inspection, deliberate execution, duplicate submission, and genuine destination result reconciliation. Confirm operators can investigate an ambiguous result without replaying it.
+- Enable the optional panel action after verifying its dedicated Gate, session and CSRF protection, and approval workflow.
+
+Follow the [production upgrade and rollback procedure](upgrading.md#controlled-message-recovery).

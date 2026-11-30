@@ -70,8 +70,16 @@ final class TalktoPanelMessageRecoveryController
 
             $confirmation = $eligible ? $this->confirmation->issue($http, $request, $operator) : null;
 
-            return $this->page($http, $message, $direction, $result, $confirmation, $this->history->forResult($request, $result),
-                $eligible ? 200 : $this->resultStatus($result));
+            return $this->page(
+                $http,
+                $message,
+                $direction,
+                $result,
+                $confirmation,
+                $this->history->forResult($request, $result),
+                $eligible ? 200 : $this->resultStatus($result),
+                approvedReasonCode: $eligible ? $request->auditReasonCode() : null,
+            );
         } catch (Throwable) {
             return $this->error($http, 'inspection_unavailable', 422);
         }
@@ -193,6 +201,7 @@ final class TalktoPanelMessageRecoveryController
         ?array $history = null,
         int $status = 200,
         ?string $error = null,
+        ?string $approvedReasonCode = null,
     ): Response {
         if ($http->expectsJson()) {
             return $error === null
@@ -207,6 +216,7 @@ final class TalktoPanelMessageRecoveryController
             'confirmation' => $confirmation,
             'history' => $history,
             'error' => $error,
+            'approvedReasonCode' => $approvedReasonCode,
         ], $status);
     }
 

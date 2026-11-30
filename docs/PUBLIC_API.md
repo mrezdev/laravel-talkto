@@ -130,6 +130,7 @@ Important supported subkeys include:
 - `talkto.dead_letter.*`
 - `talkto.observability.*`
 - `talkto.recovery.stale_after_minutes`
+- `talkto.recovery.queue_connection` (optional native synchronous recovery connection)
 - `talkto.retention.*`
 - `talkto.panel.*`
 - `talkto.incoming.handlers`
@@ -251,6 +252,8 @@ hash, sign, and verify envelopes through documented send/receive flows.
 
 ## Controlled message recovery
 
+See [Controlled Message Recovery](controlled-recovery.md) for the support matrix, owner selection, and examples. The [Recovery Authority integration guide](recovery-authority.md) documents the host implementation and transactional allowance.
+
 Inject `Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract`. Its
 `inspect(TalktoRecoveryRequest $request): TalktoRecoveryResultData` method reads
 eligibility. Its `recover(TalktoRecoveryRequest $request): TalktoRecoveryResultData`
@@ -295,7 +298,9 @@ approval. A host without suitable existing storage must leave execution unavaila
 
 The supported lanes are original outgoing transport or callback delivery and
 eligible incoming handler recovery on the owning destination with its existing
-reliable runtime. Execution is synchronous. Legacy incoming execution,
+reliable runtime. Controlled execution uses a native synchronous connection,
+which can be named with `talkto.recovery.queue_connection`. Ordinary queue
+routing stays in place. A DLQ row is optional. Legacy incoming execution,
 asynchronous recovery, and recovery with missing or uncertain evidence are
 unsupported. The eligibility evaluator, dispatch claiming service, pipelines,
 and underlying `TalktoMessageRecoveryService` remain internal.

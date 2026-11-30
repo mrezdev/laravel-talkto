@@ -250,6 +250,8 @@ php artisan talkto:audit-security
 
 Use `talkto:security-audit` as the main detailed security audit command. `talkto:audit-security` is also registered as a PASS/WARN/FAIL compatibility audit command.
 
+Controlled Message Recovery helps an authorized operator recover one eligible terminal message after resolving its failure. Inspect eligibility without changing state, then use a durable one-time allowance from the host application to execute on the original message through the standard delivery, handler, or callback path. The PHP API, Artisan CLI, and optional panel action share these checks. See [Controlled Message Recovery](docs/controlled-recovery.md).
+
 ## Local Readiness Check
 
 ```bash
@@ -337,6 +339,7 @@ Common next stops:
 - [Bidirectional callback example](docs/examples/bidirectional-callback.md)
 - [Result callbacks](docs/result-callbacks.md)
 - [Retry, DLQ, and recovery](docs/recovery-monitoring-template.md)
+- [Controlled Message Recovery](docs/controlled-recovery.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Public API](docs/PUBLIC_API.md)
 - [Upgrade guide](UPGRADE.md)

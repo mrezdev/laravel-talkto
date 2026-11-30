@@ -73,6 +73,43 @@ Result callbacks are durable and queued. `ResultCallbackSenderContract::sendResu
 
 Incoming handlers usually return a `TalktoIncomingCommandResult` and let automatic callback dispatch queue delivery. Manual `sendResult()` remains supported for advanced flows and duplicate queue attempts for the same original message/status reuse the durable callback message where possible.
 
+## Controlled Message Recovery
+
+Existing installations using ordinary Talkto flows need no database schema or
+deployment changes for this feature. Existing published configuration still
+uses package fallbacks, and the optional recovery action in the panel stays
+disabled when its settings are absent. Keep your reviewed configuration and
+migrations. Shared-hosting installations can keep their scheduled database
+`queue:work` and scheduler setup.
+
+Use the following rollout for hosts adopting [Controlled Message Recovery](controlled-recovery.md).
+
+1. Verify the package's current PHP and Laravel compatibility. Upgrade the
+   package and verify ordinary sends, receives, results, and queued workers.
+2. For incoming recovery, verify the existing [reliable result callback and
+   durable dispatch prerequisites](reliable-callbacks.md). Check that the native
+   synchronous recovery connection and the ordinary queue routing both work.
+3. Deploy compatible code to every relevant worker and publisher. Before
+   allowing recovery, finish, stop, or fence older processes, including delayed
+   or reserved jobs they may still handle. Older package versions may act on
+   protected work without recognizing controlled ownership. The communication
+   protocol is unchanged, while ownership behavior depends on the running code.
+4. Bind the [trusted host authority](recovery-authority.md), verify durable
+   allowance storage on the message connection, and rehearse independent
+   checks for business or delivery safety and prior-worker safety.
+5. Use an isolated eligible message. Run read-only inspection, explicitly
+   execute the approved case, and verify reconciliation of the genuine result.
+   Enable the optional [panel action](panel.md#controlled-message-recovery)
+   only after the complete workflow is ready.
+
+Disabling panel recovery stops new panel requests. The PHP API and CLI still
+use the authority and host operational controls. To prepare for a downgrade,
+stop new controlled executions through the authority, check the status of any
+active operations, and reconcile unresolved outcomes. Keep older workers away
+from protected work and retain the host authorization and consumption records,
+along with the related message and attempt evidence. Preserve protection until
+the case is settled through supported reconciliation.
+
 ## Migration Changes
 
 Package migrations are opt-in. Existing hosts should not enable new package migrations until table ownership and naming conflicts have been reviewed.

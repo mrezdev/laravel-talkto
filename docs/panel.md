@@ -178,8 +178,8 @@ It will not reprocess a terminal successful original message, an already `reproc
 
 ## Controlled Message Recovery
 
-Controlled recovery is a separate, opt-in action on a message detail page.
-Enable the panel and set:
+Controlled recovery is disabled by default. To offer it as a separate action
+on a message detail page, enable the panel and set the following values.
 
 ```dotenv
 TALKTO_PANEL_RECOVERY_ENABLED=true
@@ -187,12 +187,13 @@ TALKTO_PANEL_RECOVERY_GATE=recoverTalktoMessage
 ```
 
 If you maintain a previously published configuration, add the corresponding
-`panel.actions.recovery_enabled` and `panel.actions.recovery_gate` settings to
-that configuration. Missing recovery settings leave the feature disabled.
+`talkto.panel.actions.recovery_enabled` and `talkto.panel.actions.recovery_gate`
+settings to that configuration. Missing recovery settings leave the feature
+disabled.
 
 Register a dedicated gate in your application. This example delegates to an
 application service that uses your permission store to check the operator,
-current service, exact public message ID, and direction:
+current service, exact public message ID, and direction.
 
 ```php
 use App\Models\User;
@@ -220,30 +221,41 @@ connection. It must independently authenticate the actor, authorize the exact
 request, enforce a durable one-time allowance, verify business or delivery
 safety, and establish that prior workers are stopped or fenced. A historical
 handler exception also needs independently witnessed evidence for that exact
-attempt. The panel does not generate approvals. See the
-[public recovery contracts](PUBLIC_API.md#controlled-message-recovery).
+attempt. Obtain an existing approval UUID through the host workflow before
+opening recovery. See the [Recovery Authority integration guide](recovery-authority.md).
 
-On an eligible candidate's detail page, select **Recover message** and enter
-the existing approval UUID and its exact reason. **Inspect recovery** is
-read-only and reserves no allowance. Eligible inspection offers a separate
-confirmation valid for five minutes in that session. Execution then rechecks
-the gate and the engine's authorization and safety decisions. Recovery runs
-synchronously. The transport result, handler result, and confirmed
-destination result are shown separately.
+1. Open the owned original message with status `failed_final` and select
+   **Recover message**. The link identifies a candidate for inspection.
+2. Enter the existing approval UUID and select the approved reason code or
+   enter the exact approved custom reason. Submit these values through the
+   form and keep them out of URLs.
+3. Select **Inspect recovery**, a read-only check that reserves no allowance.
+   Review eligibility and the message and approval details.
+4. An eligible inspection offers a separate confirmation valid for five
+   minutes. The encrypted confirmation binds the session, authenticated
+   operator, service, exact public message ID, direction, approval UUID, and
+   approved reason. Review the selected reason or the locked approval
+   reference for a custom reason before confirming.
+5. Confirm recovery and review the actual outcome. Execution checks the Gate,
+   host authorization, eligibility and safety again, then runs synchronously.
+   Transport, handler, and confirmed destination results have separate
+   meanings. See [how to read the result](controlled-recovery.md#read-the-result-and-reconcile-uncertainty).
 
-An investigation result means execution may already have occurred. Review
-authoritative evidence before taking further action, including after a lost
-browser response. The authorized screen can show up to 20 retained recovery
-events for that request and operator. History may be incomplete after pruning.
-The durable allowance remains authoritative.
+An investigation result, browser timeout, or connection loss can occur after
+execution. Review authoritative evidence for the same message and approval
+before taking further action. The durable allowance guards duplicate
+submissions. The authorized screen can show up to 20 retained recovery events
+for that exact request, operator, and message. Pruning can shorten history
+while the host's durable allowance and consumption record remain authoritative.
 
 Supported lanes are original outgoing transport, outgoing result callback
 delivery, and terminal incoming failures in the supported reliable runtime.
 Unsafe legacy incoming execution, unsupported adapters, and asynchronous
 recovery remain unavailable. Public IDs with path separators or other
 reserved URL path characters should use the public PHP API or CLI.
-Existing published detail views remain in use and may need the recovery link
-added manually. This optional action adds no schema requirements.
+Merge the recovery link or relevant templates into existing published view
+overrides as needed. This optional action adds no frontend package or package
+schema requirements. See the [operator workflow and supported lanes](controlled-recovery.md).
 
 ## Connection Health
 

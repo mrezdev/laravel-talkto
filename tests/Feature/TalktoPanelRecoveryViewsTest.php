@@ -4,9 +4,11 @@ use Illuminate\Foundation\Auth\User as AuthenticatableUser;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\View;
+use Illuminate\Support\Str;
 use Mrezdev\LaravelTalkto\Contracts\TalktoRecoveryContract;
 use Mrezdev\LaravelTalkto\Data\TalktoRecoveryResultData;
 use Mrezdev\LaravelTalkto\Models\TalktoMessage;
+use Mrezdev\LaravelTalkto\Support\TalktoRecoveryRequest;
 
 beforeEach(function (): void {
     config([
@@ -114,6 +116,7 @@ test('only eligible inspection renders a separate confirmation and no printable 
     expect($html)->toContain(
         'Eligible for recovery',
         'Pre-execution snapshot',
+        'Recovery action',
         'It has not been reserved',
         'Confirm recovery',
         'name="confirmation" value="protected-example"',
@@ -130,8 +133,42 @@ test('only eligible inspection renders a separate confirmation and no printable 
     ]))->render();
 
     expect($denied)->toContain('Recovery denied', 'No trusted recovery authority is configured.', 'Recovery history is unavailable')
-        ->not->toContain('Pre-execution snapshot', 'Confirm recovery', 'name="confirmation"', 'talkto::panel.');
+        ->not->toContain('Approved reason', 'Pre-execution snapshot', 'Confirm recovery', 'name="confirmation"', 'talkto::panel.');
 });
+
+test('eligible html inspection shows only a safe translated approved reason before confirmation', function (string $reason, string $label): void {
+    $this->actingAs((new AuthenticatableUser)->forceFill(['id' => 12]));
+    Gate::define('recoverTalktoMessage', fn (): bool => true);
+    $token = Str::random(40);
+    $this->withSession(['_token' => $token])->withCookie(config('session.cookie'), session()->getId());
+    $requestId = (string) Str::uuid();
+    $input = ['direction' => 'incoming', 'request_id' => $requestId, 'reason' => $reason];
+    $this->mock(TalktoRecoveryContract::class)
+        ->shouldReceive('inspect')->once()
+        ->withArgs(fn (TalktoRecoveryRequest $request): bool => $request->reason === $reason && $request->requestId === $requestId)
+        ->andReturn(recoveryPanelViewResult('inspect', 'eligible', null));
+
+    $this->call('POST', '/support/talkto/messages/00042/recovery/inspect', $input, $this->prepareCookiesForRequest(), [], [
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        'HTTP_ACCEPT' => 'text/html',
+        'HTTP_X_CSRF_TOKEN' => $token,
+    ], http_build_query($input, '', '&', PHP_QUERY_RFC3986))
+        ->assertOk()
+        ->assertSeeInOrder(['Approved reason', $label, 'Confirm recovery'])
+        ->assertSee('name="confirmation"', false)
+        ->assertSee('Start a new inspection')
+        ->assertDontSee($reason)
+        ->assertDontSee($requestId)
+        ->assertDontSee('name="reason"', false)
+        ->assertDontSee('name="request_id"', false)
+        ->assertDontSee('talkto::panel.');
+})->with([
+    'peer delivery reconciled' => ['peer_delivery_reconciled', 'Peer delivery reconciled'],
+    'peer idempotency verified' => ['peer_idempotency_verified', 'Peer idempotency verified'],
+    'callback delivery reconciled' => ['callback_delivery_reconciled', 'Callback delivery reconciled'],
+    'handler safety verified' => ['handler_safety_verified', 'Handler safety verified'],
+    'custom reason' => ['private reason recorded offline', 'The custom reason is recorded in the authorized approval.'],
+]);
 
 test('recovery results describe transport and handler outcomes without implying unsupported success', function (string $status, string $reason, string $heading, string $description): void {
     $html = recoveryPanelView(recoveryPanelViewResult('recover', $status, $reason))->render();
@@ -160,11 +197,17 @@ test('an investigation shows transport completion and a destination failure as s
         'role="alert"',
         'Investigation required',
         'Recovery may already have executed',
+        'Pre-execution snapshot',
+        'Previously evaluated action',
+        'Process the original incoming message on the destination service',
+        'Execution evidence',
+        'Transport outcome',
         'Transport completed',
+        'Destination outcome',
         'Destination failure reported',
         '202',
         'Entries may have been pruned',
-    )->not->toContain('Destination success confirmed', 'Confirm recovery', 'Inspect recovery', 'talkto::panel.');
+    )->not->toContain('Recovery action', 'Destination success confirmed', 'Confirm recovery', 'Inspect recovery', 'name="confirmation"', 'Retry now', 'talkto::panel.');
 });
 
 test('recovery links to the old detail route only after disclosure and without numeric key ambiguity', function (): void {

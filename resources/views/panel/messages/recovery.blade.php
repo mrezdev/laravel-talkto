@@ -73,9 +73,19 @@
     @endif
 
     @if ($result?->isEligible() && $confirmation !== null)
+        @php
+            $approvedReasonCode = $approvedReasonCode ?? null;
+            $approvedReasonLabel = $approvedReasonCode !== null
+                ? 'talkto::panel.recovery.reason_codes.'.$approvedReasonCode
+                : 'talkto::panel.recovery.approved_custom_reason';
+        @endphp
         <section class="rounded-lg border border-amber-300 bg-white p-5 shadow-sm" aria-labelledby="recovery-confirm-heading">
             <h3 id="recovery-confirm-heading" class="text-base font-semibold text-slate-950">{{ __('talkto::panel.recovery.confirm_title') }}</h3>
             <p id="recovery-confirm-help" class="mt-1 text-sm text-slate-700">{{ __('talkto::panel.recovery.confirm_help') }}</p>
+            <dl class="mt-4 text-sm">
+                <dt class="font-medium text-slate-700">{{ __('talkto::panel.recovery.approved_reason') }}</dt>
+                <dd class="mt-0.5 text-slate-950">{{ __($approvedReasonLabel) }}</dd>
+            </dl>
             <form method="POST" action="{{ route($routePrefix.'messages.recovery.execute', $routeParameters) }}" class="mt-4 flex flex-wrap items-center gap-3" aria-describedby="recovery-confirm-help">
                 @csrf
                 <input type="hidden" name="direction" value="{{ $direction }}">

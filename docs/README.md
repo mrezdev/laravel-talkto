@@ -33,6 +33,8 @@ This is the full public documentation map for Laravel Talkto. The root [README](
 
 - [Durable initial dispatch](durable-dispatch.md) - opt-in intent storage, queue guarantees, custom builder compatibility and controlled initial-publication recovery.
 - [Recovery and monitoring](recovery-monitoring-template.md)
+- [Controlled Message Recovery](controlled-recovery.md) - inspect and recover an eligible terminal message with host approval.
+- [Recovery Authority integration](recovery-authority.md) - integrate approval, safety evidence, and durable one-time allowances in the host.
 - [Talkto Panel](panel.md)
 - [Testing](testing.md)
 - [Smoke tests](smoke-tests.md)

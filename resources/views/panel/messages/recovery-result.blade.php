@@ -14,6 +14,7 @@
     $warning = in_array($presentation, ['investigation_required', 'unknown'], true);
     $reasonKey = $result->reason === null ? null : 'talkto::panel.recovery.reasons.'.$result->reason;
     $explainReason = $reasonKey !== null && in_array($presentation, ['denied', 'dispatch_failed', 'investigation_required'], true);
+    $actionLabel = __('talkto::panel.recovery.fields.'.($result->requiresInvestigation() ? 'previously_evaluated_action' : 'action'));
     $notEstablished = __('talkto::panel.recovery.not_established');
     $displayCode = static function (string $group, ?string $code) use ($notEstablished): string {
         $key = 'talkto::panel.'.$group.'.'.$code;
@@ -47,7 +48,7 @@
                     __('talkto::panel.recovery.fields.destination_receive_status') => $displayCode('messages.statuses', $result->snapshot['destination_receive_status']),
                     __('talkto::panel.recovery.fields.destination_action_status') => $displayCode('messages.statuses', $result->snapshot['destination_action_status']),
                     __('talkto::panel.recovery.fields.category') => $displayCode('recovery.categories', $result->category),
-                    __('talkto::panel.recovery.fields.action') => $displayCode('recovery.actions', $result->action),
+                    $actionLabel => $displayCode('recovery.actions', $result->action),
                 ] as $label => $value)
                     <div>
                         <dt class="font-medium text-slate-700">{{ $label }}</dt>

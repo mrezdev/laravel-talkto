@@ -159,6 +159,26 @@ Use `--force` only for operator-approved recovery. Force can bypass safe policy 
 
 DLQ reprocess claims the original message row and the dead-letter row together when they share the configured Talkto model connection. Every package path that mutates both resources uses the same lock order: `TalktoMessage` first, then `TalktoDeadLetter`. If queue dispatch fails before a job is queued, the dead letter is marked `failed_reprocess` and the original message is restored only if it still carries the same dispatch claim and the dead letter still has the expected reprocess count.
 
+## Controlled Message Recovery
+
+Apply [controlled recovery](controlled-recovery.md) to one owned terminal
+message with an existing host approval. Authenticate the operator through the
+host, enforce a durable one-time allowance on the message connection, and
+verify business or delivery safety and worker ownership independently.
+Use a native synchronous recovery connection and keep ordinary queue routing.
+
+The ordinary stale claim and DLQ procedures apply to ordinary work. A
+protected controlled outcome requires authoritative reconciliation.
+Preserve its evidence and ownership protections and keep older workers and
+publishers away from it. Ordinary retries, stale commands, and DLQ
+`--force` provide no resolution for a protected outcome.
+
+Keep approval evidence and consumption history in the host's protected store
+independently of package pruning. Use approved reason codes or approval-bound
+references for audit display and keep case details out of command arguments.
+Restrict optional panel recovery with the dedicated Gate, web session and
+CSRF protection, and the independent host authority.
+
 ## Callback Verification
 
 Callbacks use signed envelopes too. The source app must configure the destination as an incoming source and allow the callback command, which defaults to `talkto.result`.
@@ -282,3 +302,6 @@ Also verify one outgoing command, one incoming command, one duplicate `message_i
 - Do not delete Talkto tables during rollback.
 - If v2 rollout fails, prefer fixing secrets, timestamps, headers, or nonce migrations over disabling signatures.
 - If you temporarily accept v1 during migration, document the reason and remove it after peers are upgraded.
+- If controlled recovery is in use, stop new executions through the authority
+  and reconcile active or uncertain work before downgrading. Follow the
+  [controlled recovery rollback guidance](upgrading.md#controlled-message-recovery).

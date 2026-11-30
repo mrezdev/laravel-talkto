@@ -242,6 +242,10 @@ Safe fix: Start `php artisan queue:work`, inspect failed jobs, run `php artisan 
 
 Retry, DLQ reprocess, stale recovery, and callback queueing use durable dispatch claims. Seeing `locked_by` start with `dispatch-claim:` and `locked_at` populated means a command or panel action claimed the row before queue dispatch and the worker has not started yet. If queue dispatch throws, Talkto records a dispatch failure event and restores only the row still carrying that same claim. If the PHP process crashes after the claim commits but before dispatch, `php artisan talkto:recover-stale` can recover old orphaned dispatch claims and queue one job.
 
+That stale workflow is for ordinary claims. Use the [controlled recovery
+investigation procedure](#controlled-message-recovery) when the message is
+protected or the outcome is uncertain.
+
 ## Source Message Stuck At `destination_received`
 
 Symptom: The original outgoing message reached the destination, but it never receives destination result/status.
@@ -290,6 +294,49 @@ Symptom: Panel route responds with 403.
 Likely cause: `talkto.panel.authorization.enabled` is true and the configured gate denies access.
 
 Safe fix: Define the configured gate, usually `viewTalktoPanel`, for trusted operators. Do not disable authorization in production.
+
+For a recovery action, also verify the separate recovery Gate, authenticated
+principal, and active web session. Check the authority for the exact case.
+See [panel recovery access](panel.md#controlled-message-recovery).
+
+## Controlled Message Recovery
+
+Start with the exact original message on the owning service. Use the source
+for its failed outgoing delivery, the destination for its failed incoming
+handler, and the callback producer for a failed outbound callback. The
+[operator guide](controlled-recovery.md) describes eligibility by component.
+
+| Public reason | Meaning and next action |
+| --- | --- |
+| `authorization_required` | The owning application has no bound authority. Configure the [trusted authority](recovery-authority.md) before offering recovery. |
+| `authorization_denied` | The authority denied inspection or authorization. Have the owner verify the trusted principal, permission, and exact approved case. |
+| `recovery_allowance_missing` | The authority found no durable allowance for the case. Verify enrollment in the owner's existing approval workflow. |
+| `recovery_allowance_consumed` | The allowance was used. Inspect its host record and trace the original operation to learn the outcome. Retain the consumption record. |
+| `destination_owns_failure` | A result identifies a destination handler failure. Inspect the original incoming message on the destination. |
+| `business_outcome_uncertain` | Repeat delivery or processing could be unsafe, or proof of the prior handler attempt is insufficient. Work with the component owner and reconcile authoritative business state and side effects before considering any operation. |
+| `unsafe_worker_ownership` | The authority cannot confirm that prior workers and publishers have finished, stopped, or been fenced. Verify active, reserved, and delayed work for the owning service. |
+| `unsupported_runtime_configuration` | The route, queue, storage, or adapter is unsupported. Check the native sync connection and, for incoming recovery, the destination's existing reliable callback and durable dispatch prerequisites. Preserve the ordinary queue default. |
+| `audit_reason_unavailable` | The reason is custom and has no suitable durable reference. Check the exact approved reason and its retrievable host approval reference. |
+| `active_dispatch_claim` | A dispatch owns the message. Trace its publisher and worker on the owning service and establish the outcome. |
+| `active_processing` | The message is reserved, queued, processing, or otherwise has active retry or worker state. Check the owner's queue and trace, then wait for the active work to settle. |
+| `reliable_callback_investigation_required` | The reliable operation is protected. On the destination, inspect the handler and durable callback evidence, then reconcile authoritative business state before further action. |
+| `recovery_evidence_missing` | Identity, attempt, transport, or callback evidence is insufficient. Consult the owner's retained trace and authoritative peer evidence. Missing historical evidence can leave the message ineligible. |
+| `destination_outcome_unknown` | HTTP transport was accepted and the destination reported a failure that could belong to an earlier delivery. Check the destination's authoritative state and matching signed result. |
+| `delivery_outcome_unknown` | The outgoing delivery outcome is uncertain. Trace the original outbound message on its producer and verify reception and side effects on the peer. |
+| `handler_outcome_unknown` | The destination cannot establish the handler result. Reconcile the original incoming message with the database of record and downstream effects. |
+
+For `investigation_required`, the business action may already have happened.
+Review the existing traces, audit records, and current business state on both
+services using the original IDs and approval. Only supported trusted
+reconciliation may settle protected state. A matching signed success result
+may reconcile an original outgoing command through the normal callback receiver.
+If that path cannot establish the outcome, retain the protection and continue
+the investigation.
+
+Preserve statuses, locks, counters, recovery events, and consumed approvals as
+evidence. Repeating the request, issuing a replacement command, or passing
+`--force` cannot reconcile an uncertain business operation. A lost response,
+failure, or publication problem does not refund a consumed allowance.
 
 ## Packagist Or Install Issues
 
